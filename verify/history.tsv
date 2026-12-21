@@ -18,3 +18,4 @@ ts	id	event	commit	hash	note	result
 2026-12-21T20:58:53Z	people-paging-rule	run	bcc6fd8f	ef97b04183065b3a	exit 0, 44.9 s	holds
 2026-12-21T20:59:38Z	people-cap-rule	run	bcc6fd8f	c89876a18c148efb	exit 0, 18.1 s	holds
 2026-12-21T21:00:01Z	people-list-rule	sync	bcc6fd8f	e3604393fb9a1d75	read live.rs people() unchanged by bcc6fd8f; ran check green 1086 passed	holds
+2026-12-21T21:00:10Z	waived-crates-matty-app-src-directory-rs	waive	3b08530c		New message picker layout and a 100-row render cap; the limit is copy shown in the picker, no rule of its own	waived
