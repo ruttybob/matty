@@ -1171,6 +1171,17 @@ impl MainWindow {
                     .ok();
                 });
             }
+            if let Some(query) = crate::preview::settings() {
+                // Settings on the bots rows, a frame after the window shows,
+                // for a screenshot of the toggle and its line.
+                let view = cx.weak_entity();
+                window.on_next_frame(move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.open_settings_search(query.into(), window, cx);
+                    })
+                    .ok();
+                });
+            }
         }
         let create_channel = cx.new(|cx| CreateChannelView::new(window, cx));
         let categories = cx.new(|cx| CategoryDialogs::new(window, cx));

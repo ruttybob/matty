@@ -115,6 +115,12 @@ pub fn switcher() -> Option<&'static str> {
     }
 }
 
+/// `MATTY_PREVIEW=settings`: Settings open on the rows matching "bot",
+/// for a screenshot of the bots toggle and its line. The query.
+pub fn settings() -> Option<&'static str> {
+    (value().as_deref() == Some("settings")).then_some("bot")
+}
+
 /// The people the preview hands the switcher: [`profiles`], without the
 /// bots when they are switched off, as the live people list does.
 pub fn people(show_bots: bool) -> Vec<UserProfile> {
