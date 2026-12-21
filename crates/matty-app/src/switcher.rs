@@ -746,30 +746,36 @@ impl Switcher {
         let value = |person: &crate::profile::UserProfile| {
             SharedString::from(format!("{}{}", places::PERSON_PREFIX, person.user_id))
         };
-        let people: Vec<(SharedString, SharedString, Option<Presence>, SharedString)> = people
+        // By value, so a row finds its person at once however many the
+        // team holds.
+        let mut people: std::collections::HashMap<
+            SharedString,
+            (SharedString, Option<Presence>, SharedString),
+        > = people
             .into_iter()
-            .chain(extra.iter().map(|person| {
+            .map(|(id, name, presence, person)| (id, (name, presence, person)))
+            .collect();
+        people.extend(extra.iter().map(|person| {
+            (
+                value(person),
                 (
-                    value(person),
                     person.display_name.clone(),
                     style::shown_presence(person.presence, person.tag),
                     person.user_id.clone(),
-                )
-            }))
-            .collect();
-        let tags: Vec<(SharedString, crate::profile::AuthorTag)> = tags
-            .into_iter()
-            .chain(
-                extra
-                    .iter()
-                    .filter_map(|person| Some((value(person), person.tag?))),
+                ),
             )
-            .collect();
+        }));
+        let mut tags: std::collections::HashMap<SharedString, crate::profile::AuthorTag> =
+            tags.into_iter().collect();
+        tags.extend(
+            extra
+                .iter()
+                .filter_map(|person| Some((value(person), person.tag?))),
+        );
         command.update(cx, |state, cx| {
             state.set_leading(
                 move |item, _, cx| {
-                    let (id, name, presence, person) =
-                        people.iter().find(|(id, ..)| *id == item.value)?;
+                    let (name, presence, person) = people.get(&item.value)?;
                     let theme = UiTheme::read(cx);
                     let slot = style::scaled(theme, 18.);
                     Some(
@@ -779,7 +785,7 @@ impl Switcher {
                             .flex_shrink_0()
                             .child(style::with_presence(
                                 crate::avatars::small(
-                                    id!("switcher.avatar.{id}"),
+                                    id!("switcher.avatar.{id}", id = item.value),
                                     name,
                                     person,
                                     cx,

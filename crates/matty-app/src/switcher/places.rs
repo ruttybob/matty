@@ -32,6 +32,9 @@ pub(super) const PERSON_PREFIX: &str = "~person:";
 
 /// At most this many channels opened lately lead the list.
 pub(crate) const RECENT: usize = 8;
+/// People without a conversation listed at most, best matches first: a
+/// team of thousands hands the switcher more rows than anyone reads.
+pub(crate) const PEOPLE_SHOWN: usize = 50;
 
 /// One of the user's other teams on the shown server.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -391,6 +394,14 @@ impl Places {
             });
         }
         ranked.sort_unstable_by_key(|rank| rank.key(query.is_empty()));
+        let mut people_left = PEOPLE_SHOWN;
+        ranked.retain(|rank| {
+            rank.first != Bucket::People
+                || (people_left > 0 && {
+                    people_left -= 1;
+                    true
+                })
+        });
 
         let mut items = Vec::with_capacity(ranked.len());
         let mut trailing = Vec::new();
@@ -1072,6 +1083,37 @@ mod tests {
         assert_eq!(found.description.as_deref(), Some("@adam · Engineer"));
         // A job title finds its person by a word's start.
         assert_eq!(values("engi"), [format!("{PERSON_PREFIX}u2")]);
+    }
+
+    #[test]
+    fn a_large_team_hands_the_switcher_fifty_people_at_most() {
+        let model = shown();
+        let mut people: Vec<_> = (0..10_000)
+            .map(|n| person(&format!("u{n}"), &format!("User {n}"), &format!("user-{n}")))
+            .collect();
+        let mut bot = person("bot", "mfqa-auto-bot", "mfqa-auto-bot");
+        bot.tag = Some(crate::profile::AuthorTag::Bot);
+        people.push(bot);
+        let started = std::time::Instant::now();
+        let (items, _) = items_with_people(&model, &Elsewhere::default(), "user", false, &people);
+        eprintln!(
+            "10 000 people, one keystroke: {:?}, {} rows",
+            started.elapsed(),
+            items.len()
+        );
+        let listed = |items: &[CommandItem]| {
+            items
+                .iter()
+                .filter(|item| item.value.starts_with(PERSON_PREFIX))
+                .count()
+        };
+        assert_eq!(listed(&items), PEOPLE_SHOWN);
+        // A handle's letters find the same many; one name still finds its one.
+        let (items, _) = items_with_people(&model, &Elsewhere::default(), "user-9", false, &people);
+        assert_eq!(listed(&items), PEOPLE_SHOWN);
+        let (items, _) = items_with_people(&model, &Elsewhere::default(), "mfqa", false, &people);
+        assert_eq!(listed(&items), 1);
+        assert_eq!(items[0].value, format!("{PERSON_PREFIX}bot"));
     }
 
     #[test]
