@@ -1086,6 +1086,38 @@ mod tests {
     }
 
     #[test]
+    fn a_bot_row_wears_the_bot_tag_and_a_human_row_none() {
+        let model = shown();
+        let elsewhere = Elsewhere::default();
+        let mut bot = person("u9", "MFQA Auto Bot", "mfqa-auto-bot");
+        bot.tag = Some(crate::profile::AuthorTag::Bot);
+        let human = person("u2", "Mei Tanaka", "mei");
+        let people = [bot, human];
+        let places = Places::new(
+            &model,
+            &elsewhere.teams,
+            &elsewhere.servers,
+            false,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &people,
+        );
+        let tag = |value: &str| {
+            places
+                .places
+                .iter()
+                .find(|place| place.value.as_ref() == value)
+                .and_then(|place| place.row.tag)
+        };
+        assert_eq!(
+            tag(&format!("{PERSON_PREFIX}u9")),
+            Some(crate::profile::AuthorTag::Bot)
+        );
+        assert_eq!(tag(&format!("{PERSON_PREFIX}u2")), None);
+    }
+
+    #[test]
     fn a_large_team_hands_the_switcher_fifty_people_at_most() {
         let model = shown();
         let mut people: Vec<_> = (0..10_000)

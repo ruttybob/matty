@@ -362,3 +362,54 @@ async fn people_pages_hand_no_one_over_twice_and_stop_at_the_ceiling() {
     assert_eq!(users.len(), 200 * 50 - 1);
     assert_eq!(users[0].id, "u0-0");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn people_pages_stop_at_the_first_short_page() {
+    let server = server().await;
+    let page_body = |page: usize, count: usize| -> Vec<serde_json::Value> {
+        (0..count)
+            .map(|index| {
+                json!({"id": format!("p{page}-{index}"), "username": format!("p{page}-{index}")})
+            })
+            .collect()
+    };
+    for page in 0..4 {
+        let count = if page == 3 { 7 } else { 200 };
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/v4/users"))
+            .and(wiremock::matchers::query_param("active", "true"))
+            .and(wiremock::matchers::query_param("page", page.to_string()))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(page_body(page, count)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    // The pages asked for beside the short one may answer; what they hold
+    // is dropped, as the list stops at the first short page.
+    for page in 4..10 {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/v4/users"))
+            .and(wiremock::matchers::query_param("active", "true"))
+            .and(wiremock::matchers::query_param("page", page.to_string()))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(page_body(page, 200)),
+            )
+            .expect(..)
+            .mount(&server)
+            .await;
+    }
+
+    let (sync, changes) = connected(&server).await;
+    sync.send(Command::FindPeople {
+        team_id: "t1".into(),
+    });
+    let ChangeSet::People { users, .. } =
+        next(&changes, |c| matches!(c, ChangeSet::People { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(users.len(), 3 * 200 + 7);
+    assert_eq!(users[3 * 200].id, "p3-0");
+}

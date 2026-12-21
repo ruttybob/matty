@@ -5025,12 +5025,16 @@ impl MainWindow {
             )
             .person(profile.user_id.clone());
             self.add_row("direct", row, cx);
-            self.joined.push(preview::empty_channel(
+            let mut model = preview::empty_channel(
                 profile.user_id.clone(),
                 profile.display_name.clone(),
                 kind,
                 None,
-            ));
+            );
+            // As live fills it from the user: the header shows the monogram
+            // and presence, and a bot is tagged.
+            model.person = Some(Box::new(profile.clone()));
+            self.joined.push(model);
             self.open_channel(profile.user_id.clone(), window, cx);
         }
     }
