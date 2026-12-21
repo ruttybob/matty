@@ -11015,7 +11015,65 @@ pub(crate) fn copy_image_failed(
 }
 #[cfg(test)]
 mod tests {
-    /// matty#2005: the shown server's session expires while Add server's
+    /// Picking a person who has no conversation yet opens, or asks sync for,
+    /// a direct message with the `user_id` the row named: a human and a bot
+    /// alike, and nothing else is asked.
+    #[gpui_kit::test]
+    fn a_person_picked_in_the_switcher_asks_sync_for_a_direct_message_with_them(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::switcher::SwitcherEvent;
+        cx.update(crate::test_support::init);
+        let dir = tempfile::tempdir().unwrap();
+        let account = crate::settings::SavedAccount {
+            server: "http://localhost".into(),
+            user_id: "me".into(),
+            username: "me".into(),
+            display_name: "Me".into(),
+            ..Default::default()
+        };
+        let live = crate::live::Live::start(dir.path().join("account.sqlite"), &account)
+            .unwrap()
+            .0;
+        live.sent.borrow_mut().clear();
+        let (main, cx) = cx.add_window_view(super::MainWindow::new);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.live = Some(live);
+                main.on_switcher_event(&SwitcherEvent::Message("u-mei".into()), window, cx);
+                main.on_switcher_event(
+                    &SwitcherEvent::Message("u-mfqa-auto-bot".into()),
+                    window,
+                    cx,
+                );
+            })
+        });
+        let asked: Vec<Vec<String>> = cx.update(|_, cx| {
+            main.read(cx)
+                .live
+                .as_ref()
+                .unwrap()
+                .sent
+                .borrow()
+                .iter()
+                .map(|command| match command {
+                    matty_sync::Command::OpenDirect { user_ids } => user_ids.clone(),
+                    other => panic!("a person opened something else: {other:?}"),
+                })
+                .collect()
+        });
+        assert_eq!(
+            asked,
+            [
+                vec!["u-mei".to_string()],
+                vec!["u-mfqa-auto-bot".to_string()]
+            ]
+        );
+        std::mem::forget(dir);
+    }
+
+    /// matty#2005:the shown server's session expires while Add server's
     /// sign-in card is up, which holds the sign-in prompt back until the
     /// card is cancelled. Its details still leave About Matty, and an open
     /// dialog drops them at once, so Copy details cannot copy them.
