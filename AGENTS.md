@@ -21,3 +21,12 @@
   has it, never only by dispatching the action), and the five minute walk in
   `docs/journeys/first-minutes.md` is run in the app before the pull request
   opens. A shortcut is a row in `actions::bindings()` and nowhere else.
+- Building and testing (this fork): `python3 scripts/prepare-gpui.py` materialises
+  `vendor/gpui/` (gitignored) from `patches/gpui/series.json` before Cargo runs,
+  otherwise the `gpui` crate is not found (`docs/PINS.md`); the toolchain is pinned
+  in `rust-toolchain.toml`. Tests run per crate — `cargo test -p <crate>`; the
+  workspace suite is heavy. On the owner's MacBook pi hands
+  `cargo build|check|clippy|test|fetch|run` to `~/pets/dotfiles/mini-cargo`:
+  the build runs on the Mac mini, the binary comes back into `target/`, and `run`
+  launches it here. Worktrees live under `~/pets/worktrees/matty/<name>` on
+  `feat/<name>` from `origin/master`.
