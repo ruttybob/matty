@@ -620,8 +620,6 @@ impl Switcher {
         }
     }
 
-    /// Takes what the window gathered of other teams, recent channels and
-    /// other servers, as the switcher opens.
     /// Types `query` into the field, as the user would have.
     pub fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.query = query.to_string().into();
@@ -646,6 +644,8 @@ impl Switcher {
         }
     }
 
+    /// Takes what the window gathered of other teams, recent channels and
+    /// other servers, as the switcher opens.
     pub fn set_elsewhere(&mut self, elsewhere: Elsewhere, cx: &mut Context<Self>) {
         // Opened again with nothing new to list: the rows are as they were
         // (#793).

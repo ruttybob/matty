@@ -908,9 +908,13 @@ impl MainWindow {
                         this.apply_update(update, window, cx);
                     }
                 } else if preview::enabled() {
-                    // The preview hands the switcher the people itself.
+                    // The preview hands the switcher and New message the
+                    // people itself.
                     this.switcher.update(cx, |view, cx| {
                         view.set_people(preview::people(settings.show_bots_in_search), cx)
+                    });
+                    this.new_message.update(cx, |view, cx| {
+                        view.set_profiles(preview::people(settings.show_bots_in_search), cx)
                     });
                     let images = cx.global::<crate::remote_images::RemoteImages>();
                     images.set_ask_first(settings.load_remote_images == RemoteImages::Ask);
@@ -1151,8 +1155,10 @@ impl MainWindow {
         Self::relay(&integrations, cx);
         let new_message = cx.new(|cx| NewMessageView::new(window, cx));
         if preview::enabled() {
-            new_message.update(cx, |view, cx| view.set_profiles(preview::profiles(), cx));
             let show_bots = settings::get(cx).show_bots_in_search;
+            new_message.update(cx, |view, cx| {
+                view.set_profiles(preview::people(show_bots), cx)
+            });
             switcher.update(cx, |view, cx| {
                 view.set_people(preview::people(show_bots), cx)
             });

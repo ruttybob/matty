@@ -15,7 +15,7 @@ Fixed, Removed.
 - In Compact display, long messages wrap instead of being cut off at the right edge. The name stays on the first line of the message, also when the message has a code block. In a narrow thread the text goes under the name.
 - File cards on a message that don't fit beside each other go on the next line, where the last one was cut off in a narrow window.
 - The quick switcher (Cmd/Ctrl+K) lists people you have no conversation with yet, as the web app's Find Channels does: under People, after your conversations. Enter opens a direct message with them. Bot accounts are listed too, marked BOT; the setting Show bots with the people turns them off.
-- The people list reads up to 10 000 users instead of 1 000, and hands no one over twice. Past 10 000 the switcher lists no more; New message finds the rest by asking the server.
+- The people list reads up to 10 000 users instead of 1 000, and hands no one over twice. The switcher searches only the people it has loaded, so past 10 000 it lists no more and it cannot find someone the server has not listed. New message finds the rest by asking the server.
 
 ## [1.5.0] - 2026-12-27
 
