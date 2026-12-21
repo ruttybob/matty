@@ -104,10 +104,24 @@ pub fn enabled() -> bool {
     value().is_some_and(|value| !value.is_empty() && value != "0")
 }
 
-/// `MATTY_PREVIEW=switcher`: the quick switcher opens on a person without
-/// a conversation, for a screenshot.
-pub fn switcher() -> bool {
-    value().as_deref() == Some("switcher")
+/// `MATTY_PREVIEW=switcher` (or `switcher-bot`): the quick switcher opens
+/// on a person (or a bot) without a conversation, for a screenshot. The
+/// query to open it on.
+pub fn switcher() -> Option<&'static str> {
+    match value().as_deref() {
+        Some("switcher") => Some("mei"),
+        Some("switcher-bot") => Some("mfqa"),
+        _ => None,
+    }
+}
+
+/// The people the preview hands the switcher: [`profiles`], without the
+/// bots when they are switched off, as the live people list does.
+pub fn people(show_bots: bool) -> Vec<UserProfile> {
+    profiles()
+        .into_iter()
+        .filter(|profile| show_bots || profile.tag != Some(crate::profile::AuthorTag::Bot))
+        .collect()
 }
 
 /// `MATTY_PREVIEW=priority` adds an urgent post asking for
@@ -2306,6 +2320,17 @@ pub fn profiles() -> Vec<UserProfile> {
         full_name: Some(display_name.into()),
         ..Default::default()
     };
+    // A bot account, as the web app's Find Channels lists it: its tag says
+    // so, not its name.
+    let mut bot = profile(
+        "mfqa-auto-bot",
+        "MFQA Auto Bot",
+        Some("Posts the test results"),
+        Presence::Away,
+        None,
+        None,
+    );
+    bot.tag = Some(crate::profile::AuthorTag::Bot);
     vec![
         profile(
             "priya",
@@ -2361,6 +2386,7 @@ pub fn profiles() -> Vec<UserProfile> {
             None,
             None,
         ),
+        bot,
     ]
 }
 
@@ -2676,5 +2702,13 @@ mod tests {
                 .all(|r| r.channel_id == "general")
         );
         assert!(search("no such words anywhere").is_empty());
+    }
+
+    #[test]
+    fn preview_people_leave_out_bots_when_asked() {
+        let bot = Some(crate::profile::AuthorTag::Bot);
+        assert!(people(true).iter().any(|profile| profile.tag == bot));
+        assert!(people(false).iter().all(|profile| profile.tag != bot));
+        assert_eq!(people(true).len(), people(false).len() + 1);
     }
 }

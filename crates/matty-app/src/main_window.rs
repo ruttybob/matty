@@ -908,6 +908,10 @@ impl MainWindow {
                         this.apply_update(update, window, cx);
                     }
                 } else if preview::enabled() {
+                    // The preview hands the switcher the people itself.
+                    this.switcher.update(cx, |view, cx| {
+                        view.set_people(preview::people(settings.show_bots_in_search), cx)
+                    });
                     let images = cx.global::<crate::remote_images::RemoteImages>();
                     images.set_ask_first(settings.load_remote_images == RemoteImages::Ask);
                     images.set_trusted(&settings.image_sites);
@@ -1148,17 +1152,18 @@ impl MainWindow {
         let new_message = cx.new(|cx| NewMessageView::new(window, cx));
         if preview::enabled() {
             new_message.update(cx, |view, cx| view.set_profiles(preview::profiles(), cx));
+            let show_bots = settings::get(cx).show_bots_in_search;
             switcher.update(cx, |view, cx| {
-                view.set_people(preview::profiles(), cx)
+                view.set_people(preview::people(show_bots), cx)
             });
-            if preview::switcher() {
+            if let Some(query) = preview::switcher() {
                 // Open on a person without a conversation, a frame after the
                 // window shows, for a screenshot.
                 let switcher = switcher.clone();
                 window.on_next_frame(move |window, cx| {
                     switcher.update(cx, |switcher, cx| {
                         switcher.open(window, cx);
-                        switcher.set_query("mei", window, cx);
+                        switcher.set_query(query, window, cx);
                     });
                 });
             }

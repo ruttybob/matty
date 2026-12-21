@@ -211,4 +211,14 @@ fn a_person_without_a_conversation_is_a_row_and_enter_opens_a_direct_message(
         !options(&mut cx).iter().any(|row| row == "Mei Tanaka"),
         "channels only"
     );
+    cx.press("escape");
+    cx.run_until_parked();
+    // A bot is a person here too, as in the web app's Find Channels.
+    switcher(&mut cx, "mfqa");
+    let rows = options(&mut cx);
+    assert_eq!(
+        rows.first().map(String::as_str),
+        Some("MFQA Auto Bot"),
+        "{rows:?}"
+    );
 }
