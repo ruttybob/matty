@@ -1193,6 +1193,18 @@ impl MainWindow {
                     .ok();
                 });
             }
+            if crate::preview::new_message() {
+                // The New message picker, a frame after the window shows,
+                // for a screenshot of how it fits the smallest window.
+                let view = cx.weak_entity();
+                let picker = new_message.downgrade();
+                window.on_next_frame(move |window, cx| {
+                    view.update(cx, |_, cx| {
+                        picker.update(cx, |picker, cx| picker.open(window, cx)).ok();
+                    })
+                    .ok();
+                });
+            }
             if let Some(query) = crate::preview::settings() {
                 // Settings on the bots rows, a frame after the window shows,
                 // for a screenshot of the toggle and its line.

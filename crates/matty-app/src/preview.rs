@@ -115,6 +115,12 @@ pub fn switcher() -> Option<&'static str> {
     }
 }
 
+/// `MATTY_PREVIEW=new-message`: the New message picker open on the
+/// preview's people, for a screenshot of the picker's fit and list.
+pub fn new_message() -> bool {
+    value().as_deref() == Some("new-message")
+}
+
 /// `MATTY_PREVIEW=settings`: Settings open on the rows matching "bot",
 /// for a screenshot of the bots toggle and its line. The query.
 pub fn settings() -> Option<&'static str> {
