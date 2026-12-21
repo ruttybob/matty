@@ -487,11 +487,12 @@ impl Switcher {
         let (mut items, trailing) =
             places.items(self.model.selected.as_ref(), &elsewhere.recent, &query);
         // A first people load in flight, or one that failed, is said under
-        // People instead of looking like nobody matched. While a query
-        // matches other rows the status sits after them, so Enter still
-        // takes the channel or person the user typed.
+        // People instead of looking like nobody matched. With a query it
+        // goes last, after every other row, so Enter still takes the
+        // channel, person, search or create row the user typed for.
+        let mut status = None;
         if self.forwarding.is_none() && self.people.is_empty() {
-            let status = if self.people_loading {
+            status = if self.people_loading {
                 Some(
                     CommandItem::new(LOADING_PEOPLE, t!("switcher-people-loading"))
                         .group(t!("switcher-group-people"))
@@ -508,12 +509,10 @@ impl Switcher {
             } else {
                 None
             };
-            if let Some(status) = status {
-                if query.is_empty() {
-                    items.insert(0, status);
-                } else {
-                    items.push(status);
-                }
+            if query.is_empty()
+                && let Some(status) = status.take()
+            {
+                items.insert(0, status);
             }
         }
         let colors = places.colors();
@@ -532,6 +531,8 @@ impl Switcher {
         }
         if switching {
             self.add_actions(&query, &wanted, &mut items, cx);
+            // The people status row, after every synthetic row.
+            items.extend(status);
         }
         self.list
             .command
@@ -1126,5 +1127,38 @@ mod tests {
             })
         });
         assert_eq!(event, Some(SwitcherEvent::Message("u9".into())));
+    }
+
+    /// After a failed people load the retry row stays last with a query,
+    /// so Enter takes the search or create row the user typed for.
+    #[gpui_kit::test]
+    fn a_failed_people_load_keeps_its_retry_row_last_with_a_query(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(crate::test_support::init);
+        let model = SidebarModel::default();
+        let mut built = None;
+        cx.add_window(|window, cx| {
+            built = Some(cx.new(|cx| Switcher::new(&model, window, cx)));
+            Root
+        });
+        let switcher = built.unwrap();
+        // The retry row is last, so the highlighted row is a search or
+        // create row, as the gpuicn list picks the first enabled row.
+        let highlighted = cx.update(|cx| {
+            switcher.update(cx, |switcher, cx| {
+                switcher.set_people_failed(cx);
+                switcher.elsewhere.can_create = true;
+                switcher.query = "zzz".into();
+                switcher.refresh(cx);
+                switcher
+                    .command
+                    .read(cx)
+                    .highlighted()
+                    .map(|item| item.value.to_string())
+            })
+        });
+        assert_ne!(highlighted.as_deref(), Some(RETRY_PEOPLE));
+        assert!(highlighted.is_some(), "a row is highlighted");
     }
 }
