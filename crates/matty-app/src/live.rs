@@ -4596,10 +4596,12 @@ impl Live {
                     self.avatars.learn(&user.id, user.last_picture_update);
                 }
                 // The user can message themselves, as in the web app, where
-                // they are listed as "(you)".
+                // they are listed as "(you)". A bot is a person here too,
+                // as in the web app's Find Channels: listed, marked, and
+                // openable in a direct message.
                 let mut people: Vec<_> = users
                     .iter()
-                    .filter(|user| user.delete_at == 0 && !user.is_bot)
+                    .filter(|user| user.delete_at == 0)
                     .map(|user| {
                         let mut person = self.profile(user);
                         if user.id == self.me.0 {
@@ -9794,7 +9796,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn people_list_the_user_as_you_and_leave_out_bots() {
+    fn people_list_the_user_as_you_and_keep_bots() {
         let mut live = live();
         live.apply(&change::unreads(&["t1"]));
         let person = |id: &str, bot: bool| User {
@@ -9812,9 +9814,11 @@ pub(crate) mod tests {
         });
         let people = update.people.unwrap();
         let names: Vec<_> = people.iter().map(|p| p.username.to_string()).collect();
-        assert_eq!(names, ["ada", "me", "zed"]);
+        assert_eq!(names, ["ada", "bot", "me", "zed"]);
+        // A bot is a person here too, marked as the web app marks it.
+        assert_eq!(people[1].tag, Some(crate::profile::AuthorTag::Bot));
         // The user can message themselves, named as the web app names them.
-        assert_eq!(people[1].display_name.as_ref(), "me (you)");
+        assert_eq!(people[2].display_name.as_ref(), "me (you)");
     }
 
     #[test]
