@@ -1,0 +1,20 @@
+ts	id	event	commit	hash	note	result
+2026-12-21T20:42:22Z	waived-crates-matty-app-src-preview-rs	waive	9ad4b63b		Preview fixture data for screenshots and tests; no product logic changed	waived
+2026-12-21T20:42:51Z	waived-crates-matty-app-src-live-popout-rs	waive	9ad4b63b		Copies the new show_bots field when a pane forks; no rule of its own	waived
+2026-12-21T20:42:51Z	waived-crates-matty-app-src-live-teams-rs	waive	9ad4b63b		Clears the people list on a team switch; existing reload logic, no new rule	waived
+2026-12-21T20:42:51Z	waived-crates-matty-app-src-main-window-settings-pages-rs	waive	9ad4b63b		Layout and copy for the bots toggle row; no state of its own	waived
+2026-12-21T20:42:51Z	waived-crates-matty-app-src-profile-rs	waive	9ad4b63b		Presents the BOT tag chip: border and accessibility label, visual only	waived
+2026-12-21T20:42:51Z	waived-crates-matty-app-src-settings-rs	waive	9ad4b63b		One stored boolean with a default; no rule beyond the default	waived
+2026-12-21T20:42:51Z	waived-crates-matty-app-src-main-window-rs	waive	9ad4b63b		Wires the people list and preview fixtures into views; behavior covered by tests in main_window.rs and tests/quick_switcher.rs	waived
+2026-12-21T20:42:51Z	waived-crates-matty-app-src-main-window-quick-switch-rs	waive	9ad4b63b		Routes a switcher pick to open_direct; the must-not-break test in main_window.rs covers it	waived
+2026-12-21T20:42:51Z	waived-crates-matty-app-src-switcher-rs	waive	9ad4b63b		Widget state wiring for people rows; row logic lives in switcher/places.rs	waived
+2026-12-21T20:42:57Z	people-list-rule	add	9ad4b63b	ef45803a25277220	A server user is listed as a person iff delete_at == 0 and (show_bots_in_search or not is_bot), and Places rows keep every listed person whose name matches the query, bots included, capped at fifty best matches	unchecked
+2026-12-21T20:42:57Z	people-paging-rule	add	9ad4b63b	ef97b04183065b3a	Write::People reads pages until the first short page or 50 pages, deduplicates by user id, and warns exactly once when the 50-page ceiling is reached	unchecked
+2026-12-21T20:42:57Z	people-list-rule	run	9ad4b63b	ef45803a25277220	exit 0, 18.9 s	holds
+2026-12-21T20:43:17Z	people-paging-rule	run	9ad4b63b	ef97b04183065b3a	exit 0, 24.3 s	holds
+2026-12-21T20:44:02Z	people-list-rule	amend	9ad4b63b	ef45803a25277220	was {"property":"A server user is listed as a person iff delete_at == 0 and (show_bots_in_search or not is_bot), and Places rows keep every listed person whose name matches the query, bots included, capped at fifty best matches","covers":"crates/matty-app/src/live.rs","command":"~/pets/dotfiles/mini-cargo test -p matty-app --lib","level":"sampled"} evidence: narrowed the row to live.rs; places rows get their own row	unchecked
+2026-12-21T20:44:02Z	people-cap-rule	add	9ad4b63b	c89876a18c148efb	Places ranks matching people after conversations, keeps at most fifty people rows, and lists people only when the query is not empty	unchecked
+2026-12-21T20:58:32Z	people-list-rule	run	bcc6fd8f	e3604393fb9a1d75	exit 0, 21.5 s	holds
+2026-12-21T20:58:53Z	people-paging-rule	run	bcc6fd8f	ef97b04183065b3a	exit 0, 44.9 s	holds
+2026-12-21T20:59:38Z	people-cap-rule	run	bcc6fd8f	c89876a18c148efb	exit 0, 18.1 s	holds
+2026-12-21T21:00:01Z	people-list-rule	sync	bcc6fd8f	e3604393fb9a1d75	read live.rs people() unchanged by bcc6fd8f; ran check green 1086 passed	holds
