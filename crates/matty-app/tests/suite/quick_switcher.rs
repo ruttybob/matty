@@ -204,6 +204,7 @@ fn a_person_without_a_conversation_is_a_row_and_enter_opens_a_direct_message(
         options(&mut cx).first().map(String::as_str),
         Some("Mei Tanaka")
     );
+    assert!(!cx.has("BOT"), "a person wears no tag");
     cx.press("escape");
     cx.run_until_parked();
     switcher(&mut cx, "~mei");
@@ -221,4 +222,5 @@ fn a_person_without_a_conversation_is_a_row_and_enter_opens_a_direct_message(
         Some("MFQA Auto Bot"),
         "{rows:?}"
     );
+    assert!(cx.has("BOT"), "the bot's row wears its tag");
 }
