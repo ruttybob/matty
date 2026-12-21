@@ -711,6 +711,10 @@ settings! {
     /// official client's "Disable 'User is typing…' messages", it stays
     /// empty.
     show_typing: bool = true;
+    /// Bot accounts are listed with the people in the quick switcher and
+    /// in New message, marked BOT, as the web app lists them. Off, they
+    /// are left out, as Matty did before.
+    show_bots_in_search: bool = true, local;
     /// The user's own messages get a faint background (#1645), to find
     /// their side of a long exchange at a glance.
     tint_own: bool;
@@ -2214,6 +2218,19 @@ mod tests {
         assert!(!settings.server_paused("other", 0));
         // Paused on this computer only: an imported file keeps this one's.
         assert!(settings.portable().paused_servers.is_empty());
+    }
+
+    #[test]
+    fn bots_show_unless_switched_off() -> serde_json::Result<()> {
+        let older: Settings = serde_json::from_str("{}")?;
+        assert!(older.show_bots_in_search);
+        let off = Settings {
+            show_bots_in_search: false,
+            ..Settings::default()
+        };
+        let saved: Settings = serde_json::from_str(&serde_json::to_string(&off)?)?;
+        assert!(!saved.show_bots_in_search);
+        Ok(())
     }
 
     /// The system's sounds until the person picks Mattermost's, on this

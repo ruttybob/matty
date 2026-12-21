@@ -20,6 +20,7 @@ switcher-search = Search messages
 switcher-create-channel = Create channel “{ $name }”
 switcher-group-create = New channel
 switcher-group-matches = Channels and people
+switcher-group-people = People
 switcher-group-unread = Unread
 switcher-group-recent = Recent
 switcher-group-servers = Other servers

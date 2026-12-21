@@ -2695,6 +2695,12 @@ impl MainWindow {
                 t!("prefs-show-typing"),
                 t!("prefs-show-typing-detail"),
                 flag!(settings.show_typing),
+            ))
+            .fold(local_row(
+                "preferences.show-bots",
+                t!("prefs-show-bots"),
+                t!("prefs-show-bots-detail"),
+                flag!(settings.show_bots_in_search),
             ));
         let zone = self.zone_row(selects, window, cx);
         let view = cx.entity().downgrade();

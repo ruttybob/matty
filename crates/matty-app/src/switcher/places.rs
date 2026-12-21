@@ -26,6 +26,9 @@ pub(super) const SERVER_PREFIX: &str = "~server:";
 pub(super) const ALL_SERVERS: &str = "~all-servers";
 /// The value of the row saying no other server's channel matches.
 pub(super) const NO_SERVER_MATCH: &str = "~no-server-match";
+/// The value of a person without a conversation yet: their user id. Enter
+/// starts a direct message with them, as the web app's Find Channels does.
+pub(super) const PERSON_PREFIX: &str = "~person:";
 
 /// At most this many channels opened lately lead the list.
 pub(crate) const RECENT: usize = 8;
@@ -167,6 +170,7 @@ impl Places {
         aliases: &std::collections::HashMap<String, SharedString>,
         tags: &std::collections::HashMap<String, String>,
         notes: &std::collections::HashMap<String, SharedString>,
+        people: &[crate::profile::UserProfile],
     ) -> Self {
         let mut places = Vec::new();
         // A channel under two categories is listed once.
@@ -241,6 +245,45 @@ impl Places {
                 }
             }
         }
+        // A person without a conversation yet is a place too, as in the web
+        // app's Find Channels. A conversation that already has a row keeps
+        // its row, so nobody is listed twice.
+        let with_row: std::collections::HashSet<&str> = model
+            .categories
+            .iter()
+            .flat_map(|category| category.rows.iter())
+            .filter_map(|row| row.person.as_deref())
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for person in people {
+            let user_id = person.user_id.as_ref();
+            if with_row.contains(user_id) || !seen.insert(user_id) {
+                continue;
+            }
+            let mut row = ChannelRow::new(
+                format!("{PERSON_PREFIX}{user_id}"),
+                person.display_name.clone(),
+                ChannelKind::Direct {
+                    presence: person.presence,
+                },
+            );
+            row.person = Some(person.user_id.clone());
+            row.handle = Some(person.username.clone());
+            row.position = person.position.clone();
+            row.status = person.status.clone();
+            row.tag = person.tag;
+            row.real_name = person.full_name.clone();
+            if let Some(note) = notes.get(user_id) {
+                row.purpose = Some(note.clone());
+            }
+            places.push(Place::new(
+                &row,
+                row.id.clone(),
+                t!("switcher-group-people"),
+                None,
+                0,
+            ));
+        }
         Self {
             places,
             teams: teams
@@ -285,15 +328,16 @@ impl Places {
         };
         let query = typed.to_lowercase();
         let all_servers = self.all_servers;
-        let places = self
-            .places
-            .iter()
-            .enumerate()
-            .filter(|(_, place)| match only {
-                None => true,
-                Some(Only::People) => place.row.kind.is_direct(),
-                Some(Only::Channels) => is_channel(&place.row),
-            });
+        let places = self.places.iter().enumerate().filter(|(_, place)| {
+            // A person without a conversation waits for a query.
+            let waits = query.is_empty() && place.value.starts_with(PERSON_PREFIX);
+            !waits
+                && match only {
+                    None => true,
+                    Some(Only::People) => place.row.kind.is_direct(),
+                    Some(Only::Channels) => is_channel(&place.row),
+                }
+        });
         let recent: Vec<&SharedString> = recent
             .iter()
             .filter(|id| selected != Some(*id))
@@ -322,10 +366,14 @@ impl Places {
             }
             let elsewhere_server = place.value.starts_with(SERVER_PREFIX);
             let opened = opened(place);
+            let person = place.value.starts_with(PERSON_PREFIX);
             // Rows of other servers keep to their own groups below this
-            // server's, whatever they match.
+            // server's, whatever they match. People without a conversation
+            // come after this server's conversations.
             let first = if elsewhere_server {
                 Bucket::Server
+            } else if person {
+                Bucket::People
             } else if place.unread() {
                 Bucket::Unread
             } else if opened.is_some() {
@@ -348,7 +396,7 @@ impl Places {
         for rank in ranked {
             let place = &self.places[rank.index];
             let group: SharedString = match rank.first {
-                Bucket::Server => place.home.clone(),
+                Bucket::Server | Bucket::People => place.home.clone(),
                 _ if !query.is_empty() => t!("switcher-group-matches"),
                 Bucket::Unread => t!("switcher-group-unread"),
                 Bucket::Recent => t!("switcher-group-recent"),
@@ -426,6 +474,28 @@ pub(super) fn items(
         &Default::default(),
         &Default::default(),
         &Default::default(),
+        &[],
+    )
+    .items(model.selected.as_ref(), &elsewhere.recent, query)
+}
+
+#[cfg(test)]
+fn items_with_people(
+    model: &SidebarModel,
+    elsewhere: &Elsewhere,
+    query: &str,
+    all_servers: bool,
+    people: &[crate::profile::UserProfile],
+) -> (Vec<CommandItem>, Vec<(SharedString, usize)>) {
+    Places::new(
+        model,
+        &elsewhere.teams,
+        &elsewhere.servers,
+        all_servers,
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        people,
     )
     .items(model.selected.as_ref(), &elsewhere.recent, query)
 }
@@ -445,6 +515,7 @@ enum Bucket {
     Unread,
     Recent,
     Rest,
+    People,
     Server,
 }
 
@@ -916,6 +987,7 @@ mod tests {
             &Default::default(),
             &Default::default(),
             &notes,
+            &[],
         );
         let (items, _) = places.items(model.selected.as_ref(), &[], "payable");
         let dm = items.iter().find(|item| item.value == "dm");
@@ -940,6 +1012,86 @@ mod tests {
         assert_eq!(values("~rand"), ["random"]);
         assert_eq!(values("#rand"), ["random"]);
         assert!(values("~ada").is_empty());
+    }
+
+    fn person(id: &str, name: &str, handle: &str) -> crate::profile::UserProfile {
+        crate::profile::UserProfile {
+            user_id: id.into(),
+            username: handle.into(),
+            display_name: name.into(),
+            position: Some("Engineer".into()),
+            presence: Presence::Offline,
+            status: None,
+            time_zone: None,
+            tag: None,
+            email: None,
+            last_active: None,
+            full_name: None,
+            role: None,
+            own: false,
+            attributes: None,
+        }
+    }
+
+    #[test]
+    fn a_person_without_a_conversation_is_found_after_the_conversations() {
+        let model = shown();
+        let mut bot = person("u9", "mfqa-auto-bot", "mfqa-auto-bot");
+        bot.tag = Some(crate::profile::AuthorTag::Bot);
+        bot.position = None;
+        let people = [
+            bot.clone(),
+            person("u2", "Adam Smith", "adam"),
+            // The same person twice is one row.
+            bot,
+        ];
+        let values = |query: &str| -> Vec<String> {
+            let (items, _) =
+                items_with_people(&model, &Elsewhere::default(), query, false, &people);
+            items.iter().map(|item| item.value.to_string()).collect()
+        };
+        // No query: the sidebar's own rows, as before.
+        assert!(
+            !values("")
+                .iter()
+                .any(|value| value.starts_with(PERSON_PREFIX))
+        );
+        // A bot is a person here too, found by name and by handle.
+        assert_eq!(values("mfqa-auto-bot"), [format!("{PERSON_PREFIX}u9")]);
+        // A conversation comes first, then the people.
+        assert_eq!(
+            values("ad"),
+            ["dm".to_string(), format!("{PERSON_PREFIX}u2")]
+        );
+        assert_eq!(values("@adam"), [format!("{PERSON_PREFIX}u2")]);
+        assert!(values("~adam").is_empty());
+        let (items, _) = items_with_people(&model, &Elsewhere::default(), "adam", false, &people);
+        let found = &items[0];
+        assert_eq!(found.group.as_deref(), Some("People"));
+        assert_eq!(found.description.as_deref(), Some("@adam · Engineer"));
+        // A job title finds its person by a word's start.
+        assert_eq!(values("engi"), [format!("{PERSON_PREFIX}u2")]);
+    }
+
+    #[test]
+    fn a_person_with_a_conversation_keeps_their_row() {
+        let mut model = shown();
+        for row in model
+            .categories
+            .iter_mut()
+            .flat_map(|category| &mut category.rows)
+        {
+            if row.id == "dm" {
+                row.person = Some("u1".into());
+            }
+        }
+        let people = [
+            person("u1", "Ada Lovelace", "ada"),
+            person("u2", "Adam Smith", "adam"),
+        ];
+        let (items, _) = items_with_people(&model, &Elsewhere::default(), "ada", false, &people);
+        let values: Vec<String> = items.iter().map(|item| item.value.to_string()).collect();
+        assert_eq!(values, vec!["dm".to_string(), format!("{PERSON_PREFIX}u2")]);
     }
 
     #[test]
@@ -976,6 +1128,7 @@ mod tests {
             &Default::default(),
             &tags,
             &Default::default(),
+            &[],
         );
         let (items, _) = places.items(model.selected.as_ref(), &[], "green");
         let values: Vec<&str> = items

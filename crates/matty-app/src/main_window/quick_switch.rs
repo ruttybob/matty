@@ -197,6 +197,7 @@ impl MainWindow {
             SwitcherEvent::CreateChannel(name) => self.open_create_channel_named(name, window, cx),
             SwitcherEvent::PopOut(id) => self.pop_out_channel(id.clone(), cx),
             SwitcherEvent::OpenInSplit(id) => self.open_in_split(id.clone(), window, cx),
+            SwitcherEvent::Message(user) => self.open_direct(user.clone(), window, cx),
             SwitcherEvent::Reopen(user) => self.open_direct(user.clone(), window, cx),
             SwitcherEvent::OpenThread { channel, root } => {
                 self.open_recent_thread(channel.clone(), root.clone(), window, cx)

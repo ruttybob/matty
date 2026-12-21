@@ -47,6 +47,9 @@ pub enum SwitcherEvent {
     Search(SharedString),
     /// The user chose "Create channel …" with the typed name (#1658).
     CreateChannel(SharedString),
+    /// The user picked a person without a conversation yet, by user id:
+    /// open a direct message with them.
+    Message(SharedString),
     /// The user picked the channel the switcher was opened to ask for.
     Picked { pick: Pick, channel: SharedString },
     /// The user picked a channel on another saved server, by its key on
@@ -283,6 +286,9 @@ pub struct Switcher {
     /// The user's notes on people, which find their conversations
     /// (#1765).
     notes: std::collections::HashMap<String, SharedString>,
+    /// The people of the shown team; those without a conversation are rows
+    /// of their own.
+    people: Vec<crate::profile::UserProfile>,
     _subscription: Subscription,
 }
 
@@ -334,6 +340,7 @@ impl Switcher {
             aliases: Default::default(),
             tags: Default::default(),
             notes: Default::default(),
+            people: Vec::new(),
             _subscription: subscription,
         };
         switcher.refresh(cx);
@@ -369,6 +376,8 @@ impl Switcher {
                 name,
                 text: text.to_string().into(),
             }
+        } else if let Some(user) = value.strip_prefix(places::PERSON_PREFIX) {
+            SwitcherEvent::Message(user.to_string().into())
         } else if let Some(user) = value.strip_prefix(CLOSED_PREFIX) {
             SwitcherEvent::Reopen(user.to_string().into())
         } else if let Some(index) = value.strip_prefix(THREAD_PREFIX) {
@@ -440,6 +449,12 @@ impl Switcher {
             Some(_) => (&none, &none.servers, 2),
         };
         let key = (pick, self.all_servers);
+        // A pick for something else than opening offers channels only.
+        let people: &[crate::profile::UserProfile] = if self.forwarding.is_none() {
+            &self.people
+        } else {
+            &[]
+        };
         if self.places.as_ref().is_none_or(|(built, _)| *built != key) {
             let places = places::Places::new(
                 &self.model,
@@ -449,6 +464,7 @@ impl Switcher {
                 &self.aliases,
                 &self.tags,
                 &self.notes,
+                people,
             );
             self.places = Some((key, places));
         }
@@ -477,7 +493,14 @@ impl Switcher {
         self.list
             .command
             .update(cx, |state, cx| state.set_items(items, cx));
-        Self::install_slots(&self.list.command, &self.model, trailing, colors, cx);
+        Self::install_slots(
+            &self.list.command,
+            &self.model,
+            people,
+            trailing,
+            colors,
+            cx,
+        );
     }
 
     /// Adds what the switcher offers besides places when it is there to go
@@ -599,6 +622,22 @@ impl Switcher {
 
     /// Takes what the window gathered of other teams, recent channels and
     /// other servers, as the switcher opens.
+    /// The people of the shown team. Those without a conversation are rows
+    /// of their own in the switcher, found by name, handle or position,
+    /// as the web app's Find Channels lists them.
+    pub fn set_people(&mut self, people: Vec<crate::profile::UserProfile>, cx: &mut Context<Self>) {
+        if self.people == people {
+            return;
+        }
+        self.people = people;
+        self.places = None;
+        if self.handle.is_open() {
+            self.refresh(cx);
+        } else {
+            self.stale = true;
+        }
+    }
+
     pub fn set_elsewhere(&mut self, elsewhere: Elsewhere, cx: &mut Context<Self>) {
         // Opened again with nothing new to list: the rows are as they were
         // (#793).
@@ -666,6 +705,7 @@ impl Switcher {
     fn install_slots(
         command: &Entity<CommandState>,
         model: &SidebarModel,
+        extra: &[crate::profile::UserProfile],
         trailing: Vec<(SharedString, usize)>,
         colors: Vec<(SharedString, crate::sidebar::ColorTag)>,
         cx: &mut App,
@@ -692,6 +732,30 @@ impl Switcher {
         let tags: Vec<(SharedString, crate::profile::AuthorTag)> = model
             .rows()
             .filter_map(|row| Some((row.id.clone(), row.tag?)))
+            .collect();
+        // A person without a conversation leads with their avatar and
+        // wears their tag the same way.
+        let value = |person: &crate::profile::UserProfile| {
+            SharedString::from(format!("{}{}", places::PERSON_PREFIX, person.user_id))
+        };
+        let people: Vec<(SharedString, SharedString, Option<Presence>, SharedString)> = people
+            .into_iter()
+            .chain(extra.iter().map(|person| {
+                (
+                    value(person),
+                    person.display_name.clone(),
+                    style::shown_presence(person.presence, person.tag),
+                    person.user_id.clone(),
+                )
+            }))
+            .collect();
+        let tags: Vec<(SharedString, crate::profile::AuthorTag)> = tags
+            .into_iter()
+            .chain(
+                extra
+                    .iter()
+                    .filter_map(|person| Some((value(person), person.tag?))),
+            )
             .collect();
         command.update(cx, |state, cx| {
             state.set_leading(

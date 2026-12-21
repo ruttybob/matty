@@ -3853,6 +3853,8 @@ impl MainWindow {
                 .update(cx, |view, cx| view.set_addable(people, cx));
         }
         if let Some(people) = update.people.take() {
+            self.switcher
+                .update(cx, |view, cx| view.set_people(people.clone(), cx));
             self.group_editor
                 .update(cx, |view, cx| view.set_people(people.clone(), cx));
             self.new_message

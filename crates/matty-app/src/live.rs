@@ -170,6 +170,11 @@ pub struct Live {
     join_leave_default: bool,
     /// The server shows guest tags (not `HideGuestTags`).
     guest_tags: bool,
+    /// Bot accounts count as people, as in the web app's Find Channels.
+    show_bots: bool,
+    /// The shown team's people as the server sent them, to list them again
+    /// when the bots setting flips.
+    team_users: Option<Arc<[User]>>,
     /// Each team's admins, once asked for, for the Team Admin tag on
     /// profile cards; an empty set while the answer is on its way.
     team_admins: HashMap<String, HashSet<String>>,
@@ -1329,6 +1334,8 @@ impl Live {
                 join_leave_chosen: None,
                 join_leave_default: true,
                 guest_tags: true,
+                show_bots: true,
+                team_users: None,
                 team_admins: HashMap::new(),
                 names: NameFormat::default(),
                 date_style: clock::date_style(),
@@ -3290,6 +3297,41 @@ impl Live {
         update
     }
 
+    /// The shown team's people, for a new direct message and for the quick
+    /// switcher. The user can message themselves, as in the web app, where
+    /// they are listed as "(you)". A bot is a person here too, as in the
+    /// web app's Find Channels: listed, marked, and openable in a direct
+    /// message, unless the user switched bots off.
+    fn people(&self, users: &[User]) -> Vec<UserProfile> {
+        let mut people: Vec<_> = users
+            .iter()
+            .filter(|user| user.delete_at == 0 && (self.show_bots || !user.is_bot))
+            .map(|user| {
+                let mut person = self.profile(user);
+                if user.id == self.me.0 {
+                    person.display_name =
+                        crate::t!("sidebar-direct-you", name = person.display_name.to_string());
+                }
+                person
+            })
+            .collect();
+        people.sort_by_key(|person| person.display_name.to_lowercase());
+        people
+    }
+
+    /// Lists the people again with their bots, or without them.
+    pub fn set_show_bots(&mut self, shown: bool) -> Update {
+        if shown == self.show_bots {
+            return Update::default();
+        }
+        self.show_bots = shown;
+        let mut update = Update::default();
+        if let Some(users) = self.team_users.clone() {
+            update.people = Some(self.people(&users));
+        }
+        update
+    }
+
     /// How many direct messages show while the account never chose.
     pub fn set_dm_limit_unset(&mut self, limit: usize) -> Update {
         let before = self.dm_limit();
@@ -3302,12 +3344,13 @@ impl Live {
     }
 
     /// Takes what sync needs of `settings`, at launch and on each change.
-    pub fn follow_settings(&mut self, settings: &Settings) -> [Update; 6] {
+    pub fn follow_settings(&mut self, settings: &Settings) -> [Update; 7] {
         let ask_images = settings.load_remote_images == settings::RemoteImages::Ask;
         [
             self.set_names(settings.name_format),
             self.set_date_style(clock::date_style()),
             self.set_dm_limit_unset(settings.visible_dms_unset),
+            self.set_show_bots(settings.show_bots_in_search),
             self.set_count_muted_wide(settings.badge_muted_channel_wide),
             self.set_channel_words(&settings.channel_keywords),
             self.set_ask_remote_images(ask_images, &settings.image_sites),
@@ -4595,24 +4638,8 @@ impl Live {
                 for user in users.iter() {
                     self.avatars.learn(&user.id, user.last_picture_update);
                 }
-                // The user can message themselves, as in the web app, where
-                // they are listed as "(you)". A bot is a person here too,
-                // as in the web app's Find Channels: listed, marked, and
-                // openable in a direct message.
-                let mut people: Vec<_> = users
-                    .iter()
-                    .filter(|user| user.delete_at == 0)
-                    .map(|user| {
-                        let mut person = self.profile(user);
-                        if user.id == self.me.0 {
-                            person.display_name =
-                                t!("sidebar-direct-you", name = person.display_name.to_string());
-                        }
-                        person
-                    })
-                    .collect();
-                people.sort_by_key(|person| person.display_name.to_lowercase());
-                update.people = Some(people);
+                self.team_users = Some(users.clone());
+                update.people = Some(self.people(&users));
             }
             ChangeSet::Download { file_id, state } => {
                 update.download = Some((file_id.as_str().into(), state.clone()));
@@ -9819,6 +9846,42 @@ pub(crate) mod tests {
         assert_eq!(people[1].tag, Some(crate::profile::AuthorTag::Bot));
         // The user can message themselves, named as the web app names them.
         assert_eq!(people[2].display_name.as_ref(), "me (you)");
+    }
+
+    #[test]
+    fn people_hide_bots_when_asked() {
+        let mut live = live();
+        live.apply(&ChangeSet::Unreads {
+            teams: Arc::from(vec![team("t1")]),
+        });
+        let person = |id: &str, bot: bool| User {
+            id: id.into(),
+            username: id.into(),
+            is_bot: bot,
+            ..User::default()
+        };
+        live.apply(&ChangeSet::People {
+            team_id: "t1".into(),
+            users: Arc::from(vec![
+                person("me", false),
+                person("zed", false),
+                person("bot", true),
+                person("ada", false),
+            ]),
+        });
+        // Asking for what is already so changes nothing.
+        assert!(live.set_show_bots(true).people.is_none());
+        let names = |update: Update| -> Vec<String> {
+            update
+                .people
+                .unwrap()
+                .iter()
+                .map(|p| p.username.to_string())
+                .collect()
+        };
+        assert_eq!(names(live.set_show_bots(false)), ["ada", "me", "zed"]);
+        // And back again, without asking the server.
+        assert_eq!(names(live.set_show_bots(true)), ["ada", "bot", "me", "zed"]);
     }
 
     #[test]
