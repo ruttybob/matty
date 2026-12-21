@@ -487,24 +487,33 @@ impl Switcher {
         let (mut items, trailing) =
             places.items(self.model.selected.as_ref(), &elsewhere.recent, &query);
         // A first people load in flight, or one that failed, is said under
-        // People instead of looking like nobody matched.
+        // People instead of looking like nobody matched. While a query
+        // matches other rows the status sits after them, so Enter still
+        // takes the channel or person the user typed.
         if self.forwarding.is_none() && self.people.is_empty() {
-            if self.people_loading {
-                items.insert(
-                    0,
+            let status = if self.people_loading {
+                Some(
                     CommandItem::new(LOADING_PEOPLE, t!("switcher-people-loading"))
                         .group(t!("switcher-group-people"))
                         .icon(LucideIcon::User)
                         .disabled(true),
-                );
+                )
             } else if self.people_failed {
-                items.insert(
-                    0,
+                Some(
                     CommandItem::new(RETRY_PEOPLE, t!("switcher-people-retry"))
                         .group(t!("switcher-group-people"))
                         .icon(LucideIcon::RefreshCw)
                         .keywords([t!("switcher-keyword-retry")]),
-                );
+                )
+            } else {
+                None
+            };
+            if let Some(status) = status {
+                if query.is_empty() {
+                    items.insert(0, status);
+                } else {
+                    items.push(status);
+                }
             }
         }
         let colors = places.colors();
