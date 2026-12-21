@@ -311,3 +311,54 @@ async fn browse_lists_archived_channels_without_counting_their_members() {
     assert_eq!(channels.len(), 2);
     assert_eq!(members["c1"], 4);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn people_pages_hand_no_one_over_twice_and_stop_at_the_ceiling() {
+    let server = server().await;
+    // The first user of the first page comes back on the second page
+    // too: the server hands a user over twice when someone joins
+    // between two pages.
+    let page_body = |page: usize| -> Vec<serde_json::Value> {
+        (0..200)
+            .map(|index| {
+                if page == 1 && index == 0 {
+                    json!({"id": "u0-0", "username": "u0-0"})
+                } else {
+                    json!({"id": format!("u{page}-{index}"), "username": format!("u{page}-{index}")})
+                }
+            })
+            .collect()
+    };
+    for page in 0..50 {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/v4/users"))
+            .and(wiremock::matchers::query_param("active", "true"))
+            .and(wiremock::matchers::query_param("page", page.to_string()))
+            .respond_with(
+                wiremock::ResponseTemplate::new(200).set_body_json(page_body(page)),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+    }
+    // The page past the ceiling is never asked for.
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/api/v4/users"))
+        .and(wiremock::matchers::query_param("page", "50"))
+        .respond_with(wiremock::ResponseTemplate::new(500))
+        .expect(0)
+        .mount(&server)
+        .await;
+
+    let (sync, changes) = connected(&server).await;
+    sync.send(Command::FindPeople {
+        team_id: "t1".into(),
+    });
+    let ChangeSet::People { users, .. } =
+        next(&changes, |c| matches!(c, ChangeSet::People { .. })).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(users.len(), 200 * 50 - 1);
+    assert_eq!(users[0].id, "u0-0");
+}
