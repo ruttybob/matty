@@ -675,6 +675,8 @@ pub struct Update {
     pub directory: Option<Vec<DirectoryChannel>>,
     /// The shown team's people, for a new direct message.
     pub people: Option<Vec<UserProfile>>,
+    /// The people request failed; the switcher offers a retry.
+    pub people_failed: bool,
     /// Who the server says matches a typed `@name`, channel members first.
     pub suggested: Option<(String, Vec<UserProfile>)>,
     /// A channel to switch to: the one the user joined, created or
@@ -4979,6 +4981,11 @@ impl Live {
                 self.apply_interactive(change, &mut update);
             }
             ChangeSet::Failed(CommandError::Offline { action }) => {
+                // The switcher offers a retry instead of looking like
+                // nobody matched.
+                if *action == "find people" {
+                    update.people_failed = true;
+                }
                 update.offline_refused = Some(action);
             }
             ChangeSet::Terms(terms) => {
@@ -5092,6 +5099,9 @@ impl Live {
                             ));
                         }
                     }
+                    // The switcher offers a retry instead of looking like
+                    // nobody matched; the notice says why.
+                    "find people" => update.people_failed = true,
                     "join channel" => update.join_failed = Some(target.clone().into()),
                     // Such as an address another channel has: the sidebar,
                     // header and Rename dialog go back to what the server
@@ -9953,6 +9963,30 @@ pub(crate) mod tests {
         assert_eq!(names(live.set_show_bots(false)), ["ada", "me", "zed"]);
         // And back again, without asking the server.
         assert_eq!(names(live.set_show_bots(true)), ["ada", "bot", "me", "zed"]);
+    }
+
+    #[test]
+    fn a_failed_people_load_is_reported() {
+        let mut live = live();
+        live.apply(&ChangeSet::Unreads {
+            teams: Arc::from(vec![team("t1")]),
+        });
+        let failed = live.apply(&ChangeSet::Failed(matty_sync::CommandError::Server {
+            action: "find people",
+            target: "t1".into(),
+            error: "boom".into(),
+        }));
+        assert!(failed.people_failed);
+        let offline = live.apply(&ChangeSet::Failed(matty_sync::CommandError::Offline {
+            action: "find people",
+        }));
+        assert!(offline.people_failed);
+        let other = live.apply(&ChangeSet::Failed(matty_sync::CommandError::Server {
+            action: "load users",
+            target: "t1".into(),
+            error: "boom".into(),
+        }));
+        assert!(!other.people_failed);
     }
 
     #[test]

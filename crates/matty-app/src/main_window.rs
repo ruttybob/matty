@@ -3918,6 +3918,10 @@ impl MainWindow {
             self.new_message
                 .update(cx, |view, cx| view.set_profiles(people, cx));
         }
+        if update.people_failed {
+            self.switcher
+                .update(cx, |view, cx| view.set_people_failed(cx));
+        }
         // Only while the pane still shows that kind of listing.
         if let Some(files) = update.channel_files.take()
             && self.right_pane_open

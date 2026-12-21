@@ -29,6 +29,8 @@ pub(super) const NO_SERVER_MATCH: &str = "~no-server-match";
 /// The value of a person without a conversation yet: their user id. Enter
 /// starts a direct message with them, as the web app's Find Channels does.
 pub(super) const PERSON_PREFIX: &str = "~person:";
+/// The note under the People group when more people matched than it lists.
+pub(super) const PEOPLE_MORE: &str = "~people-more";
 
 /// At most this many channels opened lately lead the list.
 pub(crate) const RECENT: usize = 8;
@@ -395,12 +397,18 @@ impl Places {
         }
         ranked.sort_unstable_by_key(|rank| rank.key(query.is_empty()));
         let mut people_left = PEOPLE_SHOWN;
+        let mut people_cut = false;
         ranked.retain(|rank| {
-            rank.first != Bucket::People
-                || (people_left > 0 && {
-                    people_left -= 1;
-                    true
-                })
+            if rank.first != Bucket::People {
+                return true;
+            }
+            if people_left > 0 {
+                people_left -= 1;
+                true
+            } else {
+                people_cut = true;
+                false
+            }
         });
 
         let mut items = Vec::with_capacity(ranked.len());
@@ -427,6 +435,15 @@ impl Places {
             if place.row.mentions > 0 {
                 trailing.push((place.value.clone(), place.row.mentions));
             }
+        }
+        if people_cut {
+            // The cap removed rows: say so, so a cut-off colleague does not
+            // look like a missing one.
+            items.push(
+                CommandItem::new(PEOPLE_MORE, t!("switcher-people-more"))
+                    .group(t!("switcher-group-people"))
+                    .disabled(true),
+            );
         }
         if all_servers && self.servers && !items.iter().any(is_server) {
             items.push(
@@ -1140,12 +1157,27 @@ mod tests {
                 .count()
         };
         assert_eq!(listed(&items), PEOPLE_SHOWN);
+        // More people matched than are listed: the note says so.
+        assert!(
+            items.iter().any(|item| {
+                item.value == PEOPLE_MORE
+                    && item
+                        .group
+                        .as_ref()
+                        .is_some_and(|group| *group == t!("switcher-group-people"))
+            }),
+            "a capped People group says more matched"
+        );
         // A handle's letters find the same many; one name still finds its one.
         let (items, _) = items_with_people(&model, &Elsewhere::default(), "user-9", false, &people);
         assert_eq!(listed(&items), PEOPLE_SHOWN);
         let (items, _) = items_with_people(&model, &Elsewhere::default(), "mfqa", false, &people);
         assert_eq!(listed(&items), 1);
         assert_eq!(items[0].value, format!("{PERSON_PREFIX}bot"));
+        assert!(
+            !items.iter().any(|item| item.value == PEOPLE_MORE),
+            "an uncapped People group has no note"
+        );
     }
 
     #[test]

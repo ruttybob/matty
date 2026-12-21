@@ -364,6 +364,9 @@ pub(super) struct Row {
     rare: bool,
     /// It differs from its default, which "More options" counts.
     changed: bool,
+    /// The description wraps to as many lines as it needs instead of the
+    /// two-line clamp, for a row whose copy states a limit in full.
+    wraps: bool,
 }
 
 /// Where a row's setting is kept, marked when its card says otherwise.
@@ -394,6 +397,7 @@ impl Row {
             kept: Kept::AsCard,
             rare: false,
             changed: false,
+            wraps: false,
         }
     }
 
@@ -408,6 +412,13 @@ impl Row {
     /// Folds the row, counted as changed when its switch is.
     fn fold(mut self) -> Self {
         self.rare = true;
+        self
+    }
+
+    /// Lets the description wrap past the two-line clamp, so none of its
+    /// words are cut off in a narrow window.
+    pub(super) fn wraps_description(mut self) -> Self {
+        self.wraps = true;
         self
     }
 
@@ -561,6 +572,7 @@ impl Row {
         // an `Item` cuts its own after two lines.
         let (description, kept) = match (self.description, self.kept.text()) {
             (Some(detail), Some(kept)) => (None, Some(format!("{detail} {kept}").into())), // i18n-ignore
+            (detail, kept) if self.wraps => (None, detail.or(kept)),
             (detail, kept) => (detail, kept),
         };
         Item::new(self.id)
@@ -2696,12 +2708,15 @@ impl MainWindow {
                 t!("prefs-show-typing-detail"),
                 flag!(settings.show_typing),
             ))
-            .fold(local_row(
-                "preferences.show-bots",
-                t!("prefs-show-bots"),
-                t!("prefs-show-bots-detail"),
-                flag!(settings.show_bots_in_search),
-            ));
+            .fold(
+                local_row(
+                    "preferences.show-bots",
+                    t!("prefs-show-bots"),
+                    t!("prefs-show-bots-detail"),
+                    flag!(settings.show_bots_in_search),
+                )
+                .wraps_description(),
+            );
         let zone = self.zone_row(selects, window, cx);
         let view = cx.entity().downgrade();
         let dates = Group::new("preferences.dates", t!("prefs-dates"))

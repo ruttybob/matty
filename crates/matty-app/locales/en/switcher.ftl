@@ -111,3 +111,7 @@ switcher-sent = Sent to { $name }
 switcher-sent-open = Open
 switcher-send-offline = Couldn't send: you're offline.
 switcher-send-too-long = Couldn't send: the message is longer than this server allows.
+switcher-people-loading = Loading people…
+switcher-people-retry = Could not load people. Press Enter to retry.
+switcher-people-more = Showing the first 50 people. Type to narrow the list.
+switcher-keyword-retry = retry

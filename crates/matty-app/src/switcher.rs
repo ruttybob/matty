@@ -50,6 +50,9 @@ pub enum SwitcherEvent {
     /// The user picked a person without a conversation yet, by user id:
     /// open a direct message with them.
     Message(SharedString),
+    /// The user asked to try loading the team's people again after a
+    /// failed load.
+    RetryPeople,
     /// The user picked the channel the switcher was opened to ask for.
     Picked { pick: Pick, channel: SharedString },
     /// The user picked a channel on another saved server, by its key on
@@ -100,6 +103,10 @@ const CLOSED_PREFIX: &str = "~closed:";
 const LINK_PREFIX: &str = "~link:";
 /// The value of a "Send to …" row: the channel id, `:`, then the text.
 const SEND_PREFIX: &str = "~send:";
+/// The People row while the team's people load for the first time.
+const LOADING_PEOPLE: &str = "~people-loading";
+/// The People row that asks for the people again after a failed load.
+const RETRY_PEOPLE: &str = "~people-retry";
 
 /// "ada: running late" (#1702): the one conversation the words before
 /// the colon name, and the text after it. Only an unambiguous match
@@ -289,6 +296,10 @@ pub struct Switcher {
     /// The people of the shown team; those without a conversation are rows
     /// of their own.
     people: Vec<crate::profile::UserProfile>,
+    /// A people request is in flight.
+    people_loading: bool,
+    /// The last people request failed; the People group offers a retry.
+    people_failed: bool,
     _subscription: Subscription,
 }
 
@@ -341,6 +352,8 @@ impl Switcher {
             tags: Default::default(),
             notes: Default::default(),
             people: Vec::new(),
+            people_loading: false,
+            people_failed: false,
             _subscription: subscription,
         };
         switcher.refresh(cx);
@@ -473,6 +486,27 @@ impl Switcher {
         };
         let (mut items, trailing) =
             places.items(self.model.selected.as_ref(), &elsewhere.recent, &query);
+        // A first people load in flight, or one that failed, is said under
+        // People instead of looking like nobody matched.
+        if self.forwarding.is_none() && self.people.is_empty() {
+            if self.people_loading {
+                items.insert(
+                    0,
+                    CommandItem::new(LOADING_PEOPLE, t!("switcher-people-loading"))
+                        .group(t!("switcher-group-people"))
+                        .icon(LucideIcon::User)
+                        .disabled(true),
+                );
+            } else if self.people_failed {
+                items.insert(
+                    0,
+                    CommandItem::new(RETRY_PEOPLE, t!("switcher-people-retry"))
+                        .group(t!("switcher-group-people"))
+                        .icon(LucideIcon::RefreshCw)
+                        .keywords([t!("switcher-keyword-retry")]),
+                );
+            }
+        }
         let colors = places.colors();
         match &self.forwarding {
             Some(Pick::AddTo(_)) => only_channels(&self.model, &mut items),
@@ -632,10 +666,53 @@ impl Switcher {
     /// of their own in the switcher, found by name, handle or position,
     /// as the web app's Find Channels lists them.
     pub fn set_people(&mut self, people: Vec<crate::profile::UserProfile>, cx: &mut Context<Self>) {
+        let settled = self.people_loading || self.people_failed;
+        self.people_loading = false;
+        self.people_failed = false;
         if self.people == people {
+            if settled {
+                self.places = None;
+                if self.handle.is_open() {
+                    self.refresh(cx);
+                } else {
+                    self.stale = true;
+                }
+            }
             return;
         }
         self.people = people;
+        self.places = None;
+        if self.handle.is_open() {
+            self.refresh(cx);
+        } else {
+            self.stale = true;
+        }
+    }
+
+    /// The team's people are being asked for; a first load says so under
+    /// People while the list is still empty.
+    pub fn set_people_loading(&mut self, cx: &mut Context<Self>) {
+        if self.people_loading {
+            return;
+        }
+        self.people_loading = true;
+        self.people_failed = false;
+        self.places = None;
+        if self.handle.is_open() {
+            self.refresh(cx);
+        } else {
+            self.stale = true;
+        }
+    }
+
+    /// The people could not be loaded: People offers a retry instead of
+    /// looking like nobody matched.
+    pub fn set_people_failed(&mut self, cx: &mut Context<Self>) {
+        self.people_loading = false;
+        if self.people_failed {
+            return;
+        }
+        self.people_failed = true;
         self.places = None;
         if self.handle.is_open() {
             self.refresh(cx);

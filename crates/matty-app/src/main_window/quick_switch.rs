@@ -25,6 +25,8 @@ impl MainWindow {
             live.send(matty_sync::Command::FindPeople {
                 team_id: team_id.to_string(),
             });
+            self.switcher
+                .update(cx, |switcher, cx| switcher.set_people_loading(cx));
         }
         let elsewhere = self.elsewhere(cx);
         self.switcher.update(cx, |switcher, cx| {
@@ -209,6 +211,17 @@ impl MainWindow {
             SwitcherEvent::OpenInSplit(id) => self.open_in_split(id.clone(), window, cx),
             SwitcherEvent::Message(user) => self.open_direct(user.clone(), window, cx),
             SwitcherEvent::Reopen(user) => self.open_direct(user.clone(), window, cx),
+            SwitcherEvent::RetryPeople => {
+                if let Some(live) = &self.live
+                    && let Some(team_id) = live.team()
+                {
+                    live.send(matty_sync::Command::FindPeople {
+                        team_id: team_id.to_string(),
+                    });
+                }
+                self.switcher
+                    .update(cx, |switcher, cx| switcher.set_people_loading(cx));
+            }
             SwitcherEvent::OpenThread { channel, root } => {
                 self.open_recent_thread(channel.clone(), root.clone(), window, cx)
             }
