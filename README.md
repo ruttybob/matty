@@ -303,7 +303,8 @@ code; see [docs/dev-loop.md](docs/dev-loop.md).
 
 `MATTY_PREVIEW=activity` adds an unread divider, typing and new arrivals,
 `MATTY_PREVIEW=failures` shows unsent messages to retry, and
-`MATTY_PREVIEW=loading` shows loading states.
+`MATTY_PREVIEW=loading` shows loading states. `MATTY_PREVIEW=switcher` opens
+the quick switcher on a person without a conversation.
 
 On macOS, notifications only show from an app bundle. `scripts/dev-bundle`
 builds an ad-hoc signed `target/Matty Dev.app` with its own bundle ID, so it

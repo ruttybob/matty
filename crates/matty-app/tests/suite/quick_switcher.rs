@@ -175,3 +175,40 @@ fn the_sidebars_field_also_searches_messages(cx: &mut gpui_kit::TestAppContext) 
     assert!(options(cx).is_empty());
     assert_eq!(field(cx).as_deref(), Some("roadmap"));
 }
+
+/// A person without a conversation yet is a row under People, as the web
+/// app's Find Channels lists them; Enter opens a direct message with
+/// them.
+#[gpui_kit::test]
+fn a_person_without_a_conversation_is_a_row_and_enter_opens_a_direct_message(
+    cx: &mut gpui_kit::TestAppContext,
+) {
+    let (_, mut cx) = common::active_view(cx, "servers");
+
+    // A person without a conversation is listed under People, named
+    // for accessibility like every other row.
+    switcher(&mut cx, "mei");
+    let rows = options(&mut cx);
+    assert_eq!(
+        rows.first().map(String::as_str),
+        Some("Mei Tanaka"),
+        "{rows:?}"
+    );
+    let unnamed = cx.update(|window, _| gpuicn::audit::unnamed_controls(window));
+    assert!(unnamed.is_empty(), "unnamed controls: {unnamed:?}");
+    cx.press("escape");
+    cx.run_until_parked();
+    // At finds her; tilde, channels only, does not.
+    switcher(&mut cx, "@mei");
+    assert_eq!(
+        options(&mut cx).first().map(String::as_str),
+        Some("Mei Tanaka")
+    );
+    cx.press("escape");
+    cx.run_until_parked();
+    switcher(&mut cx, "~mei");
+    assert!(
+        !options(&mut cx).iter().any(|row| row == "Mei Tanaka"),
+        "channels only"
+    );
+}

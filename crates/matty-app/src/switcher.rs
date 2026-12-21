@@ -622,6 +622,14 @@ impl Switcher {
 
     /// Takes what the window gathered of other teams, recent channels and
     /// other servers, as the switcher opens.
+    /// Types `query` into the field, as the user would have.
+    pub fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.query = query.to_string().into();
+        self.command
+            .update(cx, |state, cx| state.set_query(query, window, cx));
+        self.refresh(cx);
+    }
+
     /// The people of the shown team. Those without a conversation are rows
     /// of their own in the switcher, found by name, handle or position,
     /// as the web app's Find Channels lists them.
@@ -995,5 +1003,36 @@ mod tests {
         let values: Vec<_> = items.iter().map(|item| item.value.to_string()).collect();
         assert_eq!(values.len(), 2, "{values:?}");
         assert!(values.contains(&"c1".to_string()) && values.contains(&"c2".to_string()));
+    }
+
+    struct Root;
+
+    impl gpui_kit::Render for Root {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            div()
+        }
+    }
+
+    /// A person's row asks for a direct message with them, by user id.
+    #[gpui_kit::test]
+    fn a_person_row_opens_a_direct_message_with_them(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(crate::test_support::init);
+        let model = SidebarModel::default();
+        let mut built = None;
+        cx.add_window(|window, cx| {
+            built = Some(cx.new(|cx| Switcher::new(&model, window, cx)));
+            Root
+        });
+        let switcher = built.unwrap();
+        let event = cx.update(|cx| {
+            switcher.update(cx, |switcher, _| {
+                switcher.event_for(&format!("{}u9", places::PERSON_PREFIX).into())
+            })
+        });
+        assert_eq!(event, Some(SwitcherEvent::Message("u9".into())));
     }
 }

@@ -104,6 +104,12 @@ pub fn enabled() -> bool {
     value().is_some_and(|value| !value.is_empty() && value != "0")
 }
 
+/// `MATTY_PREVIEW=switcher`: the quick switcher opens on a person without
+/// a conversation, for a screenshot.
+pub fn switcher() -> bool {
+    value().as_deref() == Some("switcher")
+}
+
 /// `MATTY_PREVIEW=priority` adds an urgent post asking for
 /// acknowledgements and an important one to #general, picks Urgent in its
 /// composer, and schedules two messages there (#220).
@@ -2341,6 +2347,16 @@ pub fn profiles() -> Vec<UserProfile> {
             "arya",
             "Arya",
             Some("Maintainer"),
+            Presence::Online,
+            None,
+            None,
+        ),
+        // Posts in #town-square, with no conversation yet: the quick
+        // switcher lists her under People.
+        profile(
+            "mei",
+            "Mei Tanaka",
+            Some("Data analyst"),
             Presence::Online,
             None,
             None,

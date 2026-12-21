@@ -3319,6 +3319,12 @@ impl Live {
         people
     }
 
+    /// Whether the shown team's people have arrived, for the switcher to
+    /// know whether to ask for them.
+    pub fn people_loaded(&self) -> bool {
+        self.team_users.is_some()
+    }
+
     /// Lists the people again with their bots, or without them.
     pub fn set_show_bots(&mut self, shown: bool) -> Update {
         if shown == self.show_bots {
@@ -4639,7 +4645,7 @@ impl Live {
                     self.avatars.learn(&user.id, user.last_picture_update);
                 }
                 self.team_users = Some(users.clone());
-                update.people = Some(self.people(&users));
+                update.people = Some(self.people(users));
             }
             ChangeSet::Download { file_id, state } => {
                 update.download = Some((file_id.as_str().into(), state.clone()));

@@ -1148,6 +1148,20 @@ impl MainWindow {
         let new_message = cx.new(|cx| NewMessageView::new(window, cx));
         if preview::enabled() {
             new_message.update(cx, |view, cx| view.set_profiles(preview::profiles(), cx));
+            switcher.update(cx, |view, cx| {
+                view.set_people(preview::profiles(), cx)
+            });
+            if preview::switcher() {
+                // Open on a person without a conversation, a frame after the
+                // window shows, for a screenshot.
+                let switcher = switcher.clone();
+                window.on_next_frame(move |window, cx| {
+                    switcher.update(cx, |switcher, cx| {
+                        switcher.open(window, cx);
+                        switcher.set_query("mei", window, cx);
+                    });
+                });
+            }
         }
         let create_channel = cx.new(|cx| CreateChannelView::new(window, cx));
         let categories = cx.new(|cx| CategoryDialogs::new(window, cx));

@@ -162,6 +162,7 @@ pub(super) struct Places {
 }
 
 impl Places {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         model: &SidebarModel,
         teams: &[TeamChannels],

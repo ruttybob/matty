@@ -16,6 +16,16 @@ const CLOSED_KEPT: usize = 8;
 impl MainWindow {
     /// Cmd/Ctrl+K: the switcher, with what it lists beyond the shown team.
     pub(super) fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // People without a conversation are rows here too: the shown team's
+        // people load when they have not yet.
+        if let Some(live) = &self.live
+            && !live.people_loaded()
+            && let Some(team_id) = live.team()
+        {
+            live.send(matty_sync::Command::FindPeople {
+                team_id: team_id.to_string(),
+            });
+        }
         let elsewhere = self.elsewhere(cx);
         self.switcher.update(cx, |switcher, cx| {
             switcher.set_elsewhere(elsewhere, cx);
