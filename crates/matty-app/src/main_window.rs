@@ -871,6 +871,22 @@ pub struct MainWindow {
     sidebar_shown: bool,
 }
 
+/// The server's suggestions for New message: bots stay out while the user
+/// switched bots off, as the setting promises. Mentions in the composer
+/// keep the server's list unchanged.
+fn people_for_new_message(
+    people: Vec<crate::profile::UserProfile>,
+    show_bots: bool,
+) -> Vec<crate::profile::UserProfile> {
+    if show_bots {
+        return people;
+    }
+    people
+        .into_iter()
+        .filter(|person| person.tag != Some(crate::profile::AuthorTag::Bot))
+        .collect()
+}
+
 /// Whether notifications quote what was written: never while the screen is
 /// shared.
 fn shows_text(cx: &App) -> bool {
@@ -3872,8 +3888,10 @@ impl MainWindow {
                     pane.set_suggested(term.clone(), people.clone(), cx)
                 });
             }
+            let show_bots = settings::get(cx).show_bots_in_search;
+            let for_new_message = people_for_new_message(people.to_vec(), show_bots);
             self.new_message
-                .update(cx, |view, cx| view.add_found(people, cx));
+                .update(cx, |view, cx| view.add_found(for_new_message, cx));
         }
         if let Some((date, post)) = update.date_jump.take() {
             self.channel
@@ -11106,7 +11124,40 @@ mod tests {
         std::mem::forget(dir);
     }
 
-    /// matty#2005:the shown server's session expires while Add server's
+    #[test]
+    fn new_message_drops_bot_suggestions_only_when_bots_are_off() {
+        let person =
+            |id: &str, tag: Option<crate::profile::AuthorTag>| crate::profile::UserProfile {
+                attributes: None,
+                user_id: id.into(),
+                username: id.into(),
+                display_name: id.into(),
+                position: None,
+                presence: crate::sidebar::Presence::Offline,
+                status: None,
+                time_zone: None,
+                tag,
+                email: None,
+                last_active: None,
+                full_name: None,
+                role: None,
+                own: false,
+            };
+        let people = vec![
+            person("ada", None),
+            person("bot", Some(crate::profile::AuthorTag::Bot)),
+        ];
+        let ids = |people: Vec<crate::profile::UserProfile>| -> Vec<String> {
+            people.iter().map(|p| p.user_id.to_string()).collect()
+        };
+        assert_eq!(
+            ids(super::people_for_new_message(people.clone(), true)),
+            ["ada", "bot"]
+        );
+        assert_eq!(ids(super::people_for_new_message(people, false)), ["ada"]);
+    }
+
+    /// matty#2005: the shown server's session expires while Add server's
     /// sign-in card is up, which holds the sign-in prompt back until the
     /// card is cancelled. Its details still leave About Matty, and an open
     /// dialog drops them at once, so Copy details cannot copy them.

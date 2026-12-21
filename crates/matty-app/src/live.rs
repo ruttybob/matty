@@ -3319,12 +3319,6 @@ impl Live {
         people
     }
 
-    /// Whether the shown team's people have arrived, for the switcher to
-    /// know whether to ask for them.
-    pub fn people_loaded(&self) -> bool {
-        self.team_users.is_some()
-    }
-
     /// Lists the people again with their bots, or without them.
     pub fn set_show_bots(&mut self, shown: bool) -> Update {
         if shown == self.show_bots {
@@ -3370,7 +3364,11 @@ impl Live {
             return Update::default();
         }
         self.names = names;
-        self.rebuild_shown()
+        let mut update = self.rebuild_shown();
+        // The switcher and New message hold people with their names baked
+        // in, so they take the new format with the sidebar.
+        update.people = self.team_users.as_ref().map(|users| self.people(users));
+        update
     }
 
     /// Writes every shown date again after the user picked another way
@@ -4553,6 +4551,13 @@ impl Live {
                 if self.thread_includes(&changed) {
                     update.thread = self.thread_model();
                 }
+                // Presence is baked into each person row too, so a dot
+                // change reaches the switcher and New message.
+                if let Some(users) = self.team_users.as_ref()
+                    && users.iter().any(|user| changed.contains(user.id.as_str()))
+                {
+                    update.people = Some(self.people(users));
+                }
             }
             ChangeSet::ChannelReady { channel_id } => {
                 self.view.ready = Some(channel_id.clone());
@@ -5504,6 +5509,26 @@ impl Live {
                 for user in users.iter() {
                     self.learn_user(user);
                     self.take_me(user, &mut update);
+                }
+                // A name or picture change on a loaded team person reaches
+                // the people list the switcher holds.
+                if let Some(loaded) = &self.team_users
+                    && users
+                        .iter()
+                        .any(|user| loaded.iter().any(|known| known.id == user.id))
+                {
+                    let merged: std::sync::Arc<[User]> = loaded
+                        .iter()
+                        .map(|known| {
+                            users
+                                .iter()
+                                .find(|user| user.id == known.id)
+                                .cloned()
+                                .unwrap_or_else(|| known.clone())
+                        })
+                        .collect();
+                    self.team_users = Some(merged.clone());
+                    update.people = Some(self.people(&merged));
                 }
                 if self.names_a_group(users) {
                     update.categories = self.shown_categories();
@@ -9852,6 +9877,46 @@ pub(crate) mod tests {
         assert_eq!(people[1].tag, Some(crate::profile::AuthorTag::Bot));
         // The user can message themselves, named as the web app names them.
         assert_eq!(people[2].display_name.as_ref(), "me (you)");
+    }
+
+    #[test]
+    fn people_refresh_with_presence_names_and_user_updates() {
+        let mut live = live();
+        live.apply(&ChangeSet::Unreads {
+            teams: Arc::from(vec![team("t1")]),
+        });
+        let person = |id: &str, first: &str| User {
+            id: id.into(),
+            username: id.into(),
+            first_name: first.into(),
+            ..User::default()
+        };
+        live.apply(&ChangeSet::People {
+            team_id: "t1".into(),
+            users: Arc::from(vec![person("ada", "Ada"), person("zed", "Zed")]),
+        });
+        let presence = live
+            .apply(&ChangeSet::Presence(Arc::from(vec![Status {
+                user_id: "ada".into(),
+                status: "online".into(),
+                ..Status::default()
+            }])))
+            .people
+            .expect("a presence change rebuilds the people");
+        assert_eq!(presence[0].username.as_ref(), "ada");
+        assert_eq!(presence[0].presence, crate::sidebar::Presence::Online);
+        let renamed = live
+            .apply(&ChangeSet::Users(Arc::from(vec![person(
+                "ada", "Adelaide",
+            )])))
+            .people
+            .expect("a user update rebuilds the people");
+        assert_eq!(renamed[0].display_name.as_ref(), "Adelaide");
+        let now = live
+            .set_names(crate::settings::NameFormat::Username)
+            .people
+            .expect("a name format change rebuilds the people");
+        assert_eq!(now[0].display_name.as_ref(), "ada");
     }
 
     #[test]
