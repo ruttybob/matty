@@ -172,6 +172,8 @@ fn tag_chip(label: SharedString, cx: &App) -> impl gpui_kit::IntoElement {
         .px(theme.space(1.))
         .rounded(theme.radius.sm)
         .bg(theme.colors.muted)
+        .border_1()
+        .border_color(theme.colors.muted_foreground.opacity(0.35))
         .text_color(theme.colors.muted_foreground)
         .text_size(theme.text(10.))
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)

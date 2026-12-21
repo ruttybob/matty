@@ -110,7 +110,7 @@ pub fn enabled() -> bool {
 pub fn switcher() -> Option<&'static str> {
     match value().as_deref() {
         Some("switcher") => Some("mei"),
-        Some("switcher-bot") => Some("mfqa"),
+        Some("switcher-bot") => Some("mfqa-auto-bot"),
         _ => None,
     }
 }

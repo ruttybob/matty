@@ -1158,13 +1158,17 @@ impl MainWindow {
             });
             if let Some(query) = preview::switcher() {
                 // Open on a person without a conversation, a frame after the
-                // window shows, for a screenshot.
-                let switcher = switcher.clone();
+                // window shows, for a screenshot, with everything the
+                // switcher lists beyond the shown team as Cmd+K gives it.
+                let view = cx.weak_entity();
                 window.on_next_frame(move |window, cx| {
-                    switcher.update(cx, |switcher, cx| {
-                        switcher.open(window, cx);
-                        switcher.set_query(query, window, cx);
-                    });
+                    view.update(cx, |this, cx| {
+                        this.open_switcher(window, cx);
+                        this.switcher.update(cx, |switcher, cx| {
+                            switcher.set_query(query, window, cx);
+                        });
+                    })
+                    .ok();
                 });
             }
         }
@@ -5868,6 +5872,14 @@ impl MainWindow {
     fn open_direct(&mut self, user_id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.direct_channel(&user_id, cx) {
             self.open_in_focused_pane(id, window, cx);
+        } else if crate::preview::enabled()
+            && let Some(person) = crate::preview::profiles()
+                .into_iter()
+                .find(|person| person.user_id == user_id)
+        {
+            // The preview has no sync to make the conversation: the empty
+            // one opens as New message's does.
+            self.message(&person, window, cx);
         } else {
             self.send(Request::OpenDirect {
                 user_ids: vec![user_id.to_string()],

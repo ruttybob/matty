@@ -223,4 +223,19 @@ fn a_person_without_a_conversation_is_a_row_and_enter_opens_a_direct_message(
         "{rows:?}"
     );
     assert!(cx.has("BOT"), "the bot's row wears its tag");
+    assert!(
+        rows.iter().any(|row| row == "Create channel “mfqa”"),
+        "the synthetic rows stay under the people: {rows:?}"
+    );
+    // Enter on a person without a conversation opens it, as on a channel.
+    cx.press("escape");
+    cx.run_until_parked();
+    switcher(&mut cx, "mei");
+    cx.press("enter");
+    cx.run_until_parked();
+    let composer = cx
+        .seen()
+        .into_iter()
+        .any(|element| element.placeholder() == Some("Write to Mei Tanaka"));
+    assert!(composer, "Mei's conversation is open");
 }
