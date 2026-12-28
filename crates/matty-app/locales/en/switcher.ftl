@@ -1,6 +1,6 @@
 ## Quick switcher (switcher.rs, switcher/places.rs)
 
-switcher-placeholder = Jump to a channel, person or team…
+switcher-placeholder = Jump to a channel, person or team, or type words to search for…
 switcher-add-to-placeholder = Add { $name } to a channel…
 switcher-forward-placeholder = Forward to a channel or person…
 switcher-move-placeholder = Move the thread to a channel or person…
@@ -15,6 +15,8 @@ switcher-open-link = Open link
 switcher-group-link = Link
 switcher-search-messages = Search messages for “{ $query }”
 switcher-group-messages = Messages
+# Under the list while nothing is typed: opens message search.
+switcher-search = Search messages
 switcher-create-channel = Create channel “{ $name }”
 switcher-group-create = New channel
 switcher-group-matches = Channels and people
@@ -26,15 +28,30 @@ switcher-no-server-match = No channels on other servers match
 switcher-search-servers = Search all servers for “{ $query }”
 # Words that find a row when typed, lowercase.
 switcher-keyword-team = team
-switcher-keyword-unread = unread
 # A direct message whose person was deactivated, as the row's description.
 switcher-deactivated = Deactivated
+# The key hints under the switcher's list (#2170).
+switcher-hint-open = Open
+switcher-hint-split = Split
+switcher-hint-window = Window
+# Typed as is: a name, a colon, then a message.
+switcher-hint-send-keys = name: message
+switcher-hint-send = Quick send
 
 ## Command palette (Cmd/Ctrl+Shift+P)
 palette-placeholder = Run a command…
 palette-recent = Recent
+palette-search-detail = New search of all messages
+palette-focus-search-detail = Back to the open search
+palette-find-detail = Find text in this channel
 # A submenu's command in the palette, such as "Mute channel: For 1 hour".
 palette-submenu = { $menu }: { $item }
+# The menu's name before each presence, such as "Status: Away".
+palette-status = Status
+palette-row-up = Move up in the sidebar
+palette-row-down = Move down in the sidebar
+palette-settings-page = Settings: { $page }
+palette-mark-read = Mark channel read
 # The heading over the open channel's commands.
 palette-group-channel = This channel
 palette-group-matty = Matty
@@ -79,6 +96,10 @@ palette-plate-snoozed = { $count ->
     [one] 1 snoozed thread
    *[other] { $count } snoozed threads
 }
+# The heading over the open composer's commands: a table, a priority.
+palette-group-composer = Your message
+palette-burn-on = Turn on burn-on-read
+palette-burn-off = Turn off burn-on-read
 palette-group-conversation = This conversation
 palette-group-message = Selected message
 # "ada: running late" in the switcher sends it there without going there.

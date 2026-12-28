@@ -35,8 +35,6 @@ pub struct User {
     /// Milliseconds since the epoch the password last changed; the server
     /// sends it only for the signed-in user.
     pub last_password_update: i64,
-    /// The user's locale, such as `en`.
-    pub locale: String,
     /// Job title, when the user set one.
     pub position: String,
     /// `useAutomaticTimezone` (`"true"` or `"false"`), `automaticTimezone`
@@ -90,10 +88,13 @@ pub struct CustomStatus {
     pub emoji: String,
     /// The text, up to 100 characters.
     pub text: String,
-    /// The preset it clears after: `dont_clear`, `thirty_minutes`,
-    /// `one_hour`, `four_hours`, `today`, `this_week` or `date_and_time`.
+    /// The preset it clears after: `thirty_minutes`, `one_hour`,
+    /// `four_hours`, `today`, `this_week` or `date_and_time`; empty when it
+    /// does not clear. The server refuses any other word.
     pub duration: String,
-    /// When it clears, as RFC 3339; empty when it does not.
+    /// When it clears, as RFC 3339; empty when it does not, and then left
+    /// out, since the server refuses one that is not a time.
+    #[serde(skip_serializing_if = "String::is_empty")]
     pub expires_at: String,
 }
 
@@ -229,7 +230,7 @@ pub struct FlagConfig {
 /// A profile attribute ready to show: its label and value.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ProfileAttribute {
-    /// The field's name.
+    /// The field's display name, or its name when it has none.
     pub label: String,
     /// The value, with a select's option names joined by commas.
     pub value: String,
@@ -311,18 +312,39 @@ pub struct UserTermsOfService {
 pub struct Session {
     /// Session id (not the token).
     pub id: String,
-    /// The device id the session was created with.
-    pub device_id: String,
-    /// Milliseconds since the epoch.
-    pub create_at: i64,
-    /// Milliseconds since the epoch; 0 for no expiry.
-    pub expires_at: i64,
     /// Milliseconds since the epoch.
     pub last_activity_at: i64,
     /// What the server read from the device: `os`, `browser`, `platform`
     /// and `isMobile`, among others.
     #[serde(deserialize_with = "null_as_default")]
     pub props: std::collections::HashMap<String, String>,
+}
+
+impl Session {
+    /// How its device reads: "Mac OS · Chrome", or the platform alone. `None`
+    /// when the server could not tell.
+    pub fn device(&self) -> Option<String> {
+        let prop = |key: &str| {
+            self.props
+                .get(key)
+                .map(|value| value.trim())
+                // The server's word for a user agent it could not read.
+                .filter(|value| !value.is_empty() && !value.starts_with("Unknown"))
+        };
+        let browser = prop("browser").map(|browser| browser.split('/').next().unwrap_or(browser));
+        let parts: Vec<&str> = [prop("os").or_else(|| prop("platform")), browser]
+            .into_iter()
+            .flatten()
+            .collect();
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// The server took it for a phone.
+    pub fn is_mobile(&self) -> bool {
+        self.props
+            .get("isMobile")
+            .is_some_and(|value| value == "true")
+    }
 }
 
 /// A team: one the user belongs to, or one open to join.
@@ -373,26 +395,6 @@ pub struct TeamMember {
     pub scheme_guest: bool,
     /// Milliseconds since the epoch; nonzero when the user left.
     pub delete_at: i64,
-}
-
-/// Unread counts for a team, from `users/{uid}/teams/unread`.
-#[derive(Clone, Debug, Default, PartialEq, Deserialize, Serialize)]
-#[serde(default)]
-pub struct TeamUnread {
-    /// Team id.
-    pub team_id: String,
-    /// Unread messages, counting replies.
-    pub msg_count: i64,
-    /// Mentions, counting replies.
-    pub mention_count: i64,
-    /// Unread root posts (Collapsed Reply Threads).
-    pub msg_count_root: i64,
-    /// Mentions in root posts (Collapsed Reply Threads).
-    pub mention_count_root: i64,
-    /// Followed threads with unread replies.
-    pub thread_count: i64,
-    /// Mentions in followed threads.
-    pub thread_mention_count: i64,
 }
 
 /// A channel.
@@ -574,8 +576,6 @@ pub struct Emoji {
     /// Shortcode name, without colons.
     pub name: String,
     /// Milliseconds since the epoch.
-    pub create_at: i64,
-    /// Milliseconds since the epoch.
     pub update_at: i64,
     /// Milliseconds since the epoch; nonzero when deleted.
     pub delete_at: i64,
@@ -635,11 +635,13 @@ mod apps;
 mod bookmarks;
 mod commands;
 mod dialogs;
+mod names;
 mod posts;
 pub use apps::*;
 pub use bookmarks::*;
 pub use commands::*;
 pub use dialogs::*;
+pub use names::*;
 pub use posts::*;
 
 /// Decodes `null` as the type's default, for lists and maps the server sends

@@ -13,6 +13,15 @@ teams-elsewhere-mentions = { $server }, { $count ->
         [one] { $count } mention on other servers
        *[other] { $count } mentions on other servers
     }
+# The header button's tooltip while other servers have something waiting.
+teams-switch-mentions = { $count ->
+        [one] { $count } mention
+       *[other] { $count } mentions
+    } on { $servers ->
+        [one] { $servers } other server
+       *[other] { $servers } other servers
+    }. Switch server
+teams-switch-unread = Unread messages on other servers. Switch server
 # The team tabs, the More tab for teams that do not fit, and its menu.
 teams-tabs = Teams
 teams-more-tab = More
@@ -176,6 +185,7 @@ integrations-description-text = Incoming webhooks post to a channel from other a
 integrations-hooks = Incoming webhooks
 integrations-commands = Slash commands
 integrations-loading = Loading…
+integrations-not-loaded = Some of the lists couldn't load. { $reason }
 integrations-no-hooks = No incoming webhooks yet.
 integrations-no-commands = No custom slash commands yet.
 integrations-untitled = Untitled webhook
@@ -218,7 +228,6 @@ integrations-hook-created = The webhook's URL:
 integrations-hook-created-text = Anyone with this URL can post to the channel, so share it only with the app that posts.
 integrations-command-created = The command's token:
 integrations-command-created-text = The server sends this token with each command, so your app can check it came from Mattermost.
-integrations-failed = Couldn't load integrations: { $error }
 integrations-outgoing = Outgoing webhooks
 integrations-no-outgoing = No outgoing webhooks yet.
 integrations-outgoing-detail = In { $channel }, for { $words }
@@ -288,6 +297,8 @@ integrations-trusted-hint = Skip asking people to allow the app when they sign i
 integrations-app-made = Client ID: { $id }. The client secret:
 integrations-app-made-text = Keep the secret private. Your app needs both the client ID and the secret.
 integrations-new-secret = New secret
+integrations-new-secret-ask = The current secret stops working right away.
+integrations-new-secret-confirm = Replace secret
 integrations-new-secret-text = The old secret stops working. Update your app with the new one.
 integrations-secret-created = The app's new client secret:
 

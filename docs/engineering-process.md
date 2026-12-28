@@ -9,7 +9,7 @@
 Status: **process of record, decided by Arya on 2026-11-06** (all
 recommendations in section 6 accepted). It covers every Karya Labs
 repository as one project: `karyalabs/matty`, `karyalabs/gpuicn`,
-`karyalabs/gpui-icons`, `karyalabs/homebrew-matty` and `karyalabs/.github`.
+`karyalabs/gpui-icons`, `karyalabs/homebrew-tap` and `karyalabs/.github`.
 The repositories build on each other (gpui-icons feeds gpuicn, gpuicn feeds
 Matty, Matty feeds the Homebrew tap), so the workflows treat them as one
 pipeline (section 7). `docs/CI.md` describes only the mechanics of Matty's
@@ -240,8 +240,9 @@ become zero, and four integration servers become one.
   organization now (D4), so the queue is available; until Arya turns it on,
   merge trains stay, and T2 runs on the train PR.
 - Stacked PRs stay as they are; a stack enters the queue together.
-- Every PR links its issue and follows the template. Screenshots go in the PR
-  body, hosted in the `karyalabs/assets` repository (D6), never in `docs/`.
+- Every PR links its issue and follows the template. Screenshots go on the PR's
+  Artifacts tab (`scripts/pr-screenshots.py`, D6 revised 2026-12-20), never
+  in `docs/`.
 
 ### 5.4 Releases and versioning
 
@@ -288,7 +289,7 @@ One time:
    queue).
 2. A `release` environment in matty with `CLOUDFLARE_API_TOKEN` and
    `CLOUDFLARE_ACCOUNT_ID`, so CI deploys the web build (karyalabs.dev/matty/app).
-3. karya-karta installed on karyalabs/homebrew-matty, for the cask bump
+3. karya-karta installed on karyalabs/homebrew-tap, for the cask bump
    on stable releases (done).
 4. The `karyalabs/assets` repository (D6) and the cross-repository token or
    GitHub App (section 7.4).
@@ -304,7 +305,7 @@ Arya decided all of these on 2026-11-06: "go with the recommendations".
 | D3 | Protect `master`/`main`: require `ci`, linear history, squash only, delete merged branches? | Yes, as organization rulesets |
 | D4 | Move the repositories into a GitHub organization, for the merge queue and shared runners? | Yes, `karyalabs` (done 2026-11-06, section 9) |
 | D5 | Release by merging a release PR, or keep pushing tags? | Release PR, in every repository that publishes |
-| D6 | Where do PR screenshots live instead of `docs/screenshots`? | A separate `karyalabs/assets` repository, linked from PRs |
+| D6 | Where do PR screenshots live instead of `docs/screenshots`? | Revised 2026-12-20: a pull request artifact on the PR itself (`scripts/pr-screenshots.py`). Until then a separate `karyalabs/assets` repository, which now keeps only README, website and release-note images |
 | D7 | Release cadence: a weekly beta plus hotfixes? | Yes (Matty); libraries release on demand, at most daily |
 | D8 | Deploy matty.jha.sh from the release pipeline instead of from a Mac? | Yes |
 | D9 | Rewrite history to drop the old screenshots? | No: D3 and D6 stop the growth |
@@ -315,7 +316,7 @@ Arya decided all of these on 2026-11-06: "go with the recommendations".
 
 ```
 zed-industries/gpui ──▶ Matty’s local patch series ──▶ matty
-gpui-icons ──▶ gpuicn ──▶ matty ──▶ homebrew-matty
+gpui-icons ──▶ gpuicn ──▶ matty ──▶ homebrew-tap
                   │
                   └──▶ ui.imajha.com (gpuicn's site)
 karyalabs/.github: shared actions used by all of them

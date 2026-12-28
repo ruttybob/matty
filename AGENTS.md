@@ -8,14 +8,26 @@
   same view at the same window size (plus dark mode for color changes, and a
   video or GIF for motion). Otherwise write "Not applicable" with the reason.
   Do not open a pull request for a visible change without them.
-- Screenshots never go in this repository (CI rejects new images under
-  `docs/`). Push them to `karyalabs/assets` under `matty/<PR number>/` and
-  link the `https://raw.githubusercontent.com/karyalabs/assets/main/...`
-  URLs from the PR body.
-- How CI, releases and the other Karya Labs repositories fit together:
-  `docs/engineering-process.md`. Releases: `docs/releasing.md`.
+- Screenshots never go in a git repository (CI rejects new images under
+  `docs/`). Publish them as a pull request artifact on the PR's Artifacts tab
+  with `scripts/pr-screenshots.py <PR> --pair "<view>" before.png after.png`
+  (one `--pair` per view and theme; it embeds the images, ties the artifact
+  to the head commit, and the same `--name` adds a new version). Then point
+  the PR body's Screenshots section at
+  `https://github.com/karyalabs/matty/pull/<PR>/artifacts`. A person can also
+  drop images straight into the PR description. Do not push PR screenshots
+  to `karyalabs/assets`; it keeps only images with a stable home (README,
+  website, release notes).
+- Any visible change to the desktop or phone app also updates the design system
+  document in the same piece of work: the catalogue in `scripts/design-doc/`
+  and the screen's editable design in the document (`docs/design-doc.md`).
+- How CI works: `docs/CI.md`. Releases: `docs/releasing.md`.
 - Reusable UI comes from gpuicn; never build a local substitute for a gpuicn
-  component in Matty.
+  component in Matty. The phone app (`apps/mobile`, Flutter) has its own
+  widgets; every decision over Mattermost data stays in Rust, and generated
+  code is never edited (`docs/mobile.md`).
+- A rule or model that both apps need goes in `crates/matty-model`, which has
+  no GPUI, database or network. The apps only turn its answers into views.
 - A change to the main window's chrome, focus or keymap is tested the way it
   is used (pointer moved and clicked, keys pressed with focus where a user
   has it, never only by dispatching the action), and the five minute walk in

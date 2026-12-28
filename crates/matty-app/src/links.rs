@@ -1,136 +1,27 @@
 //! Where a link in a message goes (#85, #103): `~channel`, `@user` and
 //! `#hashtag` (rewritten to `matty://` links by `matty-markdown`), this
 //! server's permalinks and channel URLs, and everything else in the
-//! browser. [`route`] decides; the window acts on the answer.
+//! browser. [`route`], which the phone app shares, decides; the window acts
+//! on the answer.
 
 use gpui_kit::{
     App, ElementId, IntoElement, ParentElement as _, SharedString, Styled as _, Window, div,
 };
 use std::sync::Arc;
 
+pub use matty_model::links::{LinkTarget, Opening, opening, opens_directly, opens_on, route};
+
+use crate::channel::OpenEditHistory;
+use crate::confirm::Confirm;
 use crate::t;
 use crate::ui::{
-    alert_dialog::{alert_dialog, alert_dialog_action, alert_dialog_cancel},
-    button::ButtonVariant,
     collapsible::ShowMore,
-    dialog::{DialogHandle, dialog_description, dialog_popup, dialog_title},
     markdown::{
         CustomEmoji as CustomEmojiImages, EntityLinks, MarkdownBlocks, MarkdownImages,
         MarkdownView, markdown_with,
     },
     theme::UiTheme,
 };
-
-/// Where a clicked link goes.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum LinkTarget {
-    /// A channel by URL name: in `team` (a team name) from a channel URL,
-    /// or in the team on screen from `~name`.
-    Channel { team: Option<String>, name: String },
-    /// A person by username.
-    User(String),
-    /// A hashtag, without the `#`: a message search for it.
-    Hashtag(String),
-    /// A post on this server: its channel, at the post.
-    Permalink { team: String, post_id: String },
-    /// Add these people to the channel: the server's "did not get
-    /// notified" message offers it (#1018).
-    AddToChannel {
-        channel_id: String,
-        user_ids: Vec<String>,
-    },
-    /// Nothing to open: `@here`, an emoji, or a `matty://` link Matty
-    /// does not know.
-    Nothing,
-    /// Anywhere else: the system browser.
-    External(String),
-}
-
-/// Where `url` goes. `server` is the signed-in server's address, and
-/// `teams` the names of the user's teams: a channel URL in another team
-/// opens in the browser, since Matty cannot show it.
-pub fn route(url: &str, server: Option<&str>, teams: &[&str]) -> LinkTarget {
-    if let Some(entity) = url.strip_prefix("matty://") {
-        return entity_target(entity);
-    }
-    server
-        .and_then(|server| server_target(url, server, Some(teams)))
-        .unwrap_or_else(|| LinkTarget::External(url.to_owned()))
-}
-
-/// `matty://user/ana` and the rest of `matty-markdown`'s entity links.
-fn entity_target(entity: &str) -> LinkTarget {
-    let (kind, value) = entity.split_once('/').unwrap_or((entity, ""));
-    if value.is_empty() {
-        return LinkTarget::Nothing;
-    }
-    match kind {
-        "user" => LinkTarget::User(value.to_owned()),
-        "channel" => LinkTarget::Channel {
-            team: None,
-            name: value.to_owned(),
-        },
-        "hashtag" => LinkTarget::Hashtag(value.to_owned()),
-        "add-to-channel" => match value.split_once('/') {
-            Some((channel_id, ids)) if !channel_id.is_empty() && !ids.is_empty() => {
-                LinkTarget::AddToChannel {
-                    channel_id: channel_id.to_owned(),
-                    user_ids: ids.split(',').map(str::to_owned).collect(),
-                }
-            }
-            _ => LinkTarget::Nothing,
-        },
-        _ => LinkTarget::Nothing,
-    }
-}
-
-/// Whether `url` is a post, channel or direct message page of `server`,
-/// whichever team it names: a link Matty can open once it shows that
-/// server (#206), whose teams it does not know until then.
-pub fn opens_on(url: &str, server: &str) -> bool {
-    server_target(url, server, None).is_some()
-}
-
-/// A link into this server's web app: `{server}/{team}/pl/{post_id}`,
-/// `{server}/{team}/channels/{name}` or `{server}/{team}/messages/@{user}`.
-/// With `teams`, a channel or direct message link opens only through one
-/// of them; with `None`, through any.
-fn server_target(url: &str, server: &str, teams: Option<&[&str]>) -> Option<LinkTarget> {
-    let url = url::Url::parse(url).ok()?;
-    let server = url::Url::parse(server).ok()?;
-    if url.origin() != server.origin() {
-        return None;
-    }
-    let base: Vec<&str> = server.path_segments()?.filter(|s| !s.is_empty()).collect();
-    let segments: Vec<&str> = url.path_segments()?.filter(|s| !s.is_empty()).collect();
-    let rest = segments.strip_prefix(base.as_slice())?;
-    let [team, kind, value] = rest else {
-        return None;
-    };
-    let id_char = |c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_');
-    let id_like = |value: &str| !value.is_empty() && value.chars().all(id_char);
-    let known =
-        teams.is_none_or(|teams| teams.iter().any(|known| known.eq_ignore_ascii_case(team)));
-    match *kind {
-        // A post id names one post on the server, whichever team the link
-        // went through.
-        "pl" if id_like(value) => Some(LinkTarget::Permalink {
-            team: (*team).to_owned(),
-            post_id: (*value).to_owned(),
-        }),
-        "channels" if known && id_like(value) => Some(LinkTarget::Channel {
-            team: Some((*team).to_owned()),
-            name: (*value).to_owned(),
-        }),
-        "messages" if known => {
-            let user = value.strip_prefix('@')?;
-            // Usernames, unlike channel names and post IDs, can contain dots.
-            (!user.is_empty() && user.chars().all(|c| id_char(c) || c == '.'))
-                .then(|| LinkTarget::User(user.to_owned()))
-        }
-        _ => None,
-    }
-}
 
 /// The mentions in a body that are the viewer's: `@username`, and
 /// `@here`, `@channel` and `@all` when those notify them. Mattermost fills
@@ -156,15 +47,7 @@ impl OwnMentions {
             username: keys.username.clone().into(),
             channel_wide: keys.channel_wide,
             groups: keys.groups.iter().cloned().collect(),
-            marks: keys
-                .first_name
-                .iter()
-                .chain(&keys.keywords)
-                .chain(&keys.highlight)
-                // `@name` keywords are mentions, which show as chips.
-                .filter(|word| !word.starts_with('@') && !word.trim().is_empty())
-                .cloned()
-                .collect(),
+            marks: keys.marks().cloned().collect(),
         }
     }
 
@@ -246,7 +129,38 @@ pub fn message_body(
         view = view.text_size(UiTheme::read(cx).text(30.));
     }
     // As in Mattermost: a button on a rule, the whole row easy to hit.
-    ShowMore::new((id, "more"), view).divider_button()
+    ShowMore::new((id, "more"), view)
+        .estimated_height(estimated_height(body, cx))
+        .divider_button()
+}
+
+/// A low estimate of how tall `body` lays out: a line for each line of
+/// text, as if none wrapped. Show more collapses a message this tall in its
+/// first frame, before it has been measured; one that only wraps past the
+/// limit waits for its measurement, so nothing that fits starts collapsed.
+fn estimated_height(body: &str, cx: &App) -> gpui_kit::Pixels {
+    let theme = UiTheme::read(cx);
+    let line = crate::ui::theme::primitives::text::line_height(theme, theme.text(14.));
+    line * text_lines(body) as f32
+}
+
+/// The lines of `body` that show as a line of text: not blank, and not
+/// Markdown that draws none, such as a code fence or a table's rule.
+///
+/// Some lines that draw nothing still count: a link reference definition,
+/// a `***` rule, an empty `>` line. So this isn't strictly a lower bound,
+/// and a message made mostly of those can start collapsed and then expand
+/// once measured. That is rare, and the measurement corrects it.
+fn text_lines(body: &str) -> usize {
+    body.lines()
+        .map(str::trim)
+        .filter(|line| {
+            !line.is_empty()
+                && !line.starts_with("```")
+                && !line.starts_with("~~~")
+                && !line.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
+        })
+        .count()
 }
 
 /// `image_sizes` with the sizes `body` gives its images with Mattermost's
@@ -296,7 +210,7 @@ fn sized_images(
 /// with nothing but spaces between them.
 fn only_emoji(body: &str, known: &dyn Fn(&str) -> bool) -> bool {
     let body = body.trim();
-    if body.is_empty() || body.len() > 400 {
+    if body.is_empty() {
         return false;
     }
     body.split_whitespace().all(|word| {
@@ -374,19 +288,16 @@ const EDITED_SCHEME: &str = "matty-edited";
 /// table. On the user's own message a click opens the edit history, and
 /// right after the user's edit an Undo follows it (`edit_undo`).
 pub struct EditedMark {
-    on_click: Option<OpenHistory>,
+    on_click: Option<OpenEditHistory>,
     since_read: bool,
     /// The post whose edit Undo takes back, while it is offered.
     undo: Option<SharedString>,
 }
 
-/// What a click on [`EditedMark`] does.
-pub type OpenHistory = Arc<dyn Fn(&mut Window, &mut App) + Send + Sync>;
-
 impl EditedMark {
     /// The marker; `on_click`, for the user's own message, opens its edit
     /// history.
-    pub fn new(on_click: Option<OpenHistory>) -> Self {
+    pub fn new(on_click: Option<OpenEditHistory>) -> Self {
         Self {
             on_click,
             since_read: false,
@@ -410,17 +321,13 @@ impl EditedMark {
     fn element(&self, cx: &App) -> gpui_kit::AnyElement {
         use gpui_kit::Styled as _;
         let theme = UiTheme::read(cx).clone();
-        let open = self.on_click.clone().map(|on_click| {
-            std::rc::Rc::new(move |window: &mut Window, cx: &mut App| on_click(window, cx))
-                as crate::channel::OpenEditHistory
-        });
         // More than a word's gap from the words, as in Mattermost.
         div()
             .flex()
             .pl(theme.space(2.))
             .child(crate::channel::edited_hint(
                 "edited.mark",
-                open,
+                self.on_click.clone(),
                 self.since_read,
                 self.undo.clone(),
                 &theme,
@@ -554,15 +461,9 @@ fn cached_source(
     let emoji = custom.map_or((0, 0), crate::emoji::CustomEmoji::identity);
     let channel_names = cx.try_global::<ChannelNames>();
     let channels = channel_names.map_or((0, 0), ChannelNames::identity);
-    let (formatting, emoticons) =
-        crate::settings::SettingsStore::try_global(cx).map_or((true, true), |store| {
-            let settings = store.read(cx).get();
-            (settings.formatting, settings.emoticons)
-        });
-    let store = crate::settings::SettingsStore::try_global(cx);
-    let rules = store
-        .as_ref()
-        .map_or(&[][..], |store| store.read(cx).get().link_rules.as_slice());
+    let settings = crate::settings::get(cx);
+    let (formatting, emoticons) = (settings.formatting, settings.emoticons);
+    let rules = settings.link_rules.as_slice();
     SOURCES.with_borrow_mut(|cache| {
         if cache.emoji != emoji
             || cache.channels != channels
@@ -590,16 +491,21 @@ fn cached_source(
             plain_source(body)
         }
         .into();
-        let converted;
-        let text = if emoticons {
-            converted = matty_markdown::emoticons_as_emoji_codes(body);
-            converted.as_str()
+        let emoji_only = if body.trim().len() <= 400 {
+            let converted;
+            let text = if formatting && emoticons {
+                converted = matty_markdown::emoticons_as_emoji_codes(body);
+                converted.as_str()
+            } else {
+                body.as_ref()
+            };
+            // Without formatting a `:name:` stays text.
+            only_emoji(text, &|name| {
+                formatting && (crate::emoji::lookup(name).is_some() || is_custom(name))
+            })
         } else {
-            body.as_ref()
+            false
         };
-        let emoji_only = only_emoji(text, &|name| {
-            crate::emoji::lookup(name).is_some() || is_custom(name)
-        });
         cache.sources.insert(key, (source.clone(), emoji_only));
         (source, emoji_only)
     })
@@ -712,9 +618,8 @@ pub fn markdown_body(
 ) -> MarkdownView {
     let custom = cx.try_global::<crate::emoji::CustomEmoji>();
     let is_custom = |name: &str| custom.is_some_and(|known| known.contains(name));
-    let emoticons = crate::settings::SettingsStore::try_global(cx)
-        .is_none_or(|store| store.read(cx).get().emoticons);
-    let source = body_source_with(body, emoticons, &is_custom, &link_rules(cx));
+    let settings = crate::settings::get(cx);
+    let source = body_source_with(body, settings.emoticons, &is_custom, &settings.link_rules);
     let source = resolve_channels(
         &source,
         cx.try_global::<ChannelNames>(),
@@ -745,8 +650,11 @@ fn markdown_from_source(
     image_width: f32,
     cx: &App,
 ) -> MarkdownView {
-    // Table cells and headings are views of their own; they get the same
-    // plugins and link handling as the message around them.
+    // Table cells and headings with a link, an emoji, code and the like are
+    // views of their own; they get the same plugins and link handling as the
+    // message around them. The plugins leave plain, bold, italic and struck
+    // text alone, so the others are drawn as text: a view for each cell made
+    // a message with a large table slow to scroll.
     let blocks = {
         let image_sizes = image_sizes.to_vec();
         let on_link = on_link.clone();
@@ -754,6 +662,7 @@ fn markdown_from_source(
         let own = own.clone();
         MarkdownBlocks::new()
             .html_as_text()
+            .plain_text_directly()
             .inline(move |id, source, _, cx| {
                 with_message_plugins(
                     markdown_with(id, source, MarkdownBlocks::new().html_as_text(), cx),
@@ -762,6 +671,7 @@ fn markdown_from_source(
                     on_link_menu.clone(),
                     &own,
                     image_width,
+                    cx,
                 )
             })
     };
@@ -774,7 +684,23 @@ fn markdown_from_source(
         ));
     // Mattermost does not render HTML in a message: `<b>` shows as the
     // text it is written as.
-    with_message_plugins(body, image_sizes, on_link, on_link_menu, own, image_width)
+    with_message_plugins(
+        body,
+        image_sizes,
+        on_link,
+        on_link_menu,
+        own,
+        image_width,
+        cx,
+    )
+}
+
+/// The fill and text of a search hit in a message: a pale wash of the
+/// theme's `info` blue under the body text, which reads in light and dark
+/// and is never the amber of a mention.
+pub fn search_hit_colors(cx: &App) -> (gpui_kit::Rgba, gpui_kit::Rgba) {
+    let colors = UiTheme::read(cx).colors;
+    (colors.info.opacity(0.22), colors.foreground)
 }
 
 /// `view` with a message's emoji, images, entity chips and link handling.
@@ -786,7 +712,9 @@ fn with_message_plugins(
     on_link_menu: Option<LinkMenu>,
     own: &OwnMentions,
     image_width: f32,
+    cx: &App,
 ) -> MarkdownView {
+    let (hit_fill, hit_text) = search_hit_colors(cx);
     let chip = on_link.clone();
     let own = own.clone();
     let image_link = on_link.clone();
@@ -813,8 +741,13 @@ fn with_message_plugins(
                 .placeholder(|url, _, cx| crate::remote_images::placeholder(url, cx))
                 .on_click(move |url, window, cx| image_link(url, window, cx)),
         )
-        // Highlighted words: plain text with the mention fill, no link.
-        .plugin(EntityLinks::new("mark").highlight(|_| true))
+        // Search hits: plain text on their own wash, no link. Amber is
+        // kept for mentions of you, so a hit never reads as one (#2153).
+        .plugin(
+            EntityLinks::new("mark")
+                .highlight(|_| true)
+                .highlight_colors(hit_fill, hit_text),
+        )
         .plugin(
             EntityLinks::new("matty")
                 .on_click(move |target, window, cx| {
@@ -823,8 +756,10 @@ fn with_message_plugins(
                 .highlight(move |target| own.matches(target)),
         )
         // Where a link goes, as a browser's status bar or the desktop app's
-        // corner shows it: link text can say anything.
-        .link_tooltip(|url, _, cx| crate::ui::tooltip::text_tooltip(link_destination(url), cx))
+        // corner shows it: link text can say anything. In a transcript the
+        // line under the composer says it; anywhere else, a tooltip.
+        .on_link_hover(|url, window, cx| crate::link_status::hover(url, window, cx))
+        .link_tooltip(|url, window, cx| crate::link_status::link_tooltip(url, window, cx))
         // A right-click on a link opens its menu, never the link (#757);
         // a left or middle click, Enter or a tap opens it.
         .on_link_click(move |url, event, window, cx| match event {
@@ -848,10 +783,12 @@ fn with_message_plugins(
 pub(crate) const INLINE_IMAGE_MAX_WIDTH: f32 = 480.;
 const INLINE_IMAGE_MAX_HEIGHT: f32 = 500.;
 
-/// What hovering a link says: the address it opens, cut short in the
-/// middle when long, or whom a `tel:` or `mailto:` link calls or writes to.
+/// What hovering a link says: the address it opens, with its escaped
+/// letters shown as letters as browsers do and cut short in the middle when
+/// long, or whom a `tel:` or `mailto:` link calls or writes to.
 pub(crate) fn link_destination(url: &str) -> SharedString {
     const LONGEST: usize = 90;
+    let url = &readable_url(url);
     if let Some(number) = url.strip_prefix("tel:") {
         return t!("link-call", number = number.to_string());
     }
@@ -868,16 +805,113 @@ pub(crate) fn link_destination(url: &str) -> SharedString {
     format!("{head}…{tail}").into()
 }
 
+/// `url` with its percent-escaped UTF-8 letters (`%C3%A9`) decoded, as a
+/// browser's status line shows them; escaped ASCII (`%20`, `%2F`) stays, so
+/// the address still reads as the one that opens, and so do escaped bytes
+/// that make no letter. So does a character that shows nothing or reorders
+/// the text around it (a zero-width space, a right-to-left override):
+/// decoded, it could make the address read as another, so it shows
+/// escaped, and is escaped when the URL has it raw.
+fn readable_url(url: &str) -> String {
+    let bytes = url.as_bytes();
+    // The byte a `%XX` at `at` escapes, when it is a non-ASCII one.
+    let escaped = |at: usize| {
+        let hex = bytes.get(at + 1..at + 3)?;
+        (bytes[at] == b'%' && hex.iter().all(u8::is_ascii_hexdigit))
+            .then(|| u8::from_str_radix(std::str::from_utf8(hex).ok()?, 16).ok())
+            .flatten()
+            .filter(|byte| *byte >= 0x80)
+    };
+    let mut out = String::with_capacity(url.len());
+    let mut at = 0;
+    while let Some(c) = url[at..].chars().next() {
+        let mut run = Vec::new();
+        let mut end = at;
+        while let Some(byte) = escaped(end) {
+            run.push(byte);
+            end += 3;
+        }
+        if run.is_empty() {
+            push_shown(&mut out, c);
+            at += c.len_utf8();
+            continue;
+        }
+        // The run, read once: its letters as letters, and each escape that
+        // makes none, or a hidden character, as written.
+        let escapes = |from: usize, len: usize| &url[at + from * 3..at + (from + len) * 3];
+        let mut done = 0;
+        for chunk in run.utf8_chunks() {
+            for c in chunk.valid().chars() {
+                if hidden(c) {
+                    out.push_str(escapes(done, c.len_utf8()));
+                } else {
+                    out.push(c);
+                }
+                done += c.len_utf8();
+            }
+            out.push_str(escapes(done, chunk.invalid().len()));
+            done += chunk.invalid().len();
+        }
+        at = end;
+    }
+    out
+}
+
+/// Pushes `c` onto `out`, escaped if it is [`hidden`].
+fn push_shown(out: &mut String, c: char) {
+    if hidden(c) {
+        let mut utf8 = [0; 4];
+        for byte in c.encode_utf8(&mut utf8).bytes() {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    } else {
+        out.push(c);
+    }
+}
+
+/// Whether `c` draws nothing, or changes how the text around it reads,
+/// without showing itself: controls, spaces other than ASCII's, and the
+/// format and default-ignorable characters, the bidirectional controls
+/// among them.
+fn hidden(c: char) -> bool {
+    if c.is_ascii() {
+        return c.is_ascii_control();
+    }
+    c.is_control()
+        || c.is_whitespace()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{034F}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{08E2}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FEFF}'
+                | '\u{FFA0}'
+                | '\u{FFF0}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
 #[cfg(test)]
 fn body_source(body: &str, emoticons: bool, is_custom: &dyn Fn(&str) -> bool) -> String {
     body_source_with(body, emoticons, is_custom, &[])
-}
-
-/// The issue-key rules (#1507) set on this computer.
-fn link_rules(cx: &App) -> std::rc::Rc<[crate::settings::LinkRule]> {
-    crate::settings::SettingsStore::try_global(cx)
-        .map(|store| store.read(cx).get().link_rules.as_slice().into())
-        .unwrap_or_else(|| std::rc::Rc::from([]))
 }
 
 /// `body` with its entities as links, read the way Mattermost shows it:
@@ -894,39 +928,33 @@ fn body_source_with(
     is_custom: &dyn Fn(&str) -> bool,
     rules: &[crate::settings::LinkRule],
 ) -> String {
-    let body = matty_markdown::close_fences_with_trailing_text(body);
-    let (body, _) = matty_markdown::image_dimensions(&body);
-    let body = if emoticons {
-        matty_markdown::emoticons_as_emoji_codes(&body)
-    } else {
-        body
-    };
-    let body = matty_markdown::mattermost_strong(&body);
-    let linked = matty_markdown::link_entities_and_emoji_in_source(
-        &body,
+    let rules: Vec<(&str, &str)> = rules
+        .iter()
+        .map(|rule| (rule.prefix.as_str(), rule.url.as_str()))
+        .collect();
+    matty_markdown::rewrite_source(
+        body,
+        emoticons,
         &|name| crate::emoji::lookup(name).is_some() || is_custom(name),
         &|name| crate::emoji::lookup(name).map(str::to_owned),
         &|glyph| crate::emoji::name_of(glyph).map(str::to_owned),
-    );
-    let linked = if rules.is_empty() {
-        linked
-    } else {
-        let rules: Vec<(&str, &str)> = rules
-            .iter()
-            .map(|rule| (rule.prefix.as_str(), rule.url.as_str()))
-            .collect();
-        matty_markdown::link_keys_in_source(&linked, &rules)
-    };
-    matty_markdown::hard_line_breaks(&linked)
+        &rules,
+    )
 }
 
 /// A body shown as typed, for the web app's "Enable post formatting" off:
 /// Markdown punctuation is escaped so it reads literally, every line break
-/// stays, and links still link.
+/// stays, and links still link. So does the offer to add people to the
+/// channel under the server's message, which nobody typed.
 fn plain_source(body: &str) -> String {
+    let (body, offer) = match body.rsplit_once("\n\n") {
+        Some((typed, last)) if last.contains("](matty://add-to-channel/") => (typed, Some(last)),
+        _ => (body, None),
+    };
     let mut out = String::with_capacity(body.len() + body.len() / 8);
     let mut after_url = false;
-    for (index, line) in body.split('\n').enumerate() {
+    // A backslash after the last line would show.
+    for (index, line) in body.trim_end().split('\n').enumerate() {
         if index > 0 {
             // A backslash right after a URL would go into its link.
             out.push_str(if after_url { " \\\n" } else { "\\\n" });
@@ -952,7 +980,7 @@ fn plain_source(body: &str) -> String {
                 continue;
             }
             for c in word.chars() {
-                // Colons stay, so :emoji: still shows.
+                // Colons and @ mean nothing to Markdown on their own.
                 if c.is_ascii_punctuation() && c != ':' && c != '@' {
                     out.push('\\');
                 }
@@ -960,38 +988,11 @@ fn plain_source(body: &str) -> String {
             }
         }
     }
+    if let Some(offer) = offer {
+        out.push_str("\n\n");
+        out.push_str(offer);
+    }
     out
-}
-
-/// What to do with the channel a link named, once found.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Opening {
-    /// The user is in it: open it.
-    Open,
-    /// A public channel the user is not in: offer to join.
-    Join,
-    /// A channel of a team the user is not on.
-    OtherTeam,
-    /// Private, archived, or otherwise not the user's to open.
-    Closed,
-}
-
-/// Whether the user can open `channel` from a link: `member` says it is
-/// in one of the user's teams' sidebars, `on_team` that the user is on its
-/// team. A channel of another of the user's teams opens there, its team
-/// shown first (#89).
-pub fn opening(channel: &matty_api::models::Channel, member: bool, on_team: bool) -> Opening {
-    if member {
-        return Opening::Open;
-    }
-    if !on_team {
-        return Opening::OtherTeam;
-    }
-    if channel.kind == "O" && channel.delete_at == 0 {
-        Opening::Join
-    } else {
-        Opening::Closed
-    }
 }
 
 /// A public channel a link named that the user is not in.
@@ -1000,19 +1001,26 @@ pub struct JoinOffer {
     pub channel_id: SharedString,
     pub name: SharedString,
     /// The permalink's post, to jump to once joined.
-    pub post: Option<SharedString>,
+    pub post: Option<LinkedPost>,
 }
 
-/// "You're not in #name": gpuicn's alert dialog, kept mounted while closed. `on_join`
-/// runs when the user chooses Join.
-pub fn join_dialog(
-    handle: &DialogHandle,
-    offer: Option<&JoinOffer>,
-    on_join: impl Fn(&mut Window, &mut App) + 'static,
-    window: &mut Window,
-    cx: &mut App,
-) -> impl IntoElement {
-    let theme = UiTheme::read(cx).clone();
+/// A post to open a channel at.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkedPost {
+    pub id: SharedString,
+    /// For a reply the channel leaves to its thread, the thread's root:
+    /// the channel goes there, and the thread opens at the reply.
+    pub root: Option<SharedString>,
+}
+
+impl From<SharedString> for LinkedPost {
+    fn from(id: SharedString) -> Self {
+        Self { id, root: None }
+    }
+}
+
+/// "You're not in #name": gpuicn's alert dialog, kept mounted while closed.
+pub(crate) fn join_dialog(offer: Option<&JoinOffer>) -> Confirm {
     let title = offer.map_or_else(
         || t!("link-join-title-unknown"),
         |offer| t!("link-join-title", name = offer.name.to_string()),
@@ -1022,26 +1030,15 @@ pub fn join_dialog(
     } else {
         t!("link-join-channel")
     };
-    let popup = dialog_popup("link.join.popup", t!("link-join"), cx)
-        .child(dialog_title("link.join.title", cx).child(title))
-        .child(dialog_description("link.join.description", cx).child(what))
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap(theme.space(2.))
-                .pt(theme.space(2.))
-                .child(
-                    alert_dialog_cancel("link.join.cancel")
-                        .variant(ButtonVariant::Outline)
-                        .label(t!("link-join-cancel")),
-                )
-                .child(alert_dialog_action("link.join.confirm").label(t!("link-join"))),
-        );
-    alert_dialog("link.join", handle, popup, window, cx).on_ok(move |_, window, cx| {
-        on_join(window, cx);
-        true
-    })
+    Confirm {
+        id: "link.join".into(),
+        name: Some(t!("link-join")),
+        title,
+        detail: what,
+        cancel: t!("link-join-cancel"),
+        action: t!("link-join"),
+        ..Default::default()
+    }
 }
 
 /// Whether the switcher's query is a link worth offering to open.
@@ -1053,9 +1050,20 @@ pub fn looks_like_link(query: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    /// Show more's first-frame estimate counts the lines that draw text:
+    /// not blank lines, code fences or a table's rule.
+    #[test]
+    fn the_height_estimate_counts_lines_of_text() {
+        assert_eq!(text_lines(""), 0);
+        assert_eq!(text_lines("one line"), 1);
+        assert_eq!(text_lines("a\n\nb\n   \nc"), 3);
+        assert_eq!(text_lines("```\nlet a = 1;\n```"), 1);
+        assert_eq!(text_lines("| a | b |\n|---|:-:|\n| 1 | 2 |"), 2);
+        assert!(text_lines(crate::preview::LONG_POST) > 30);
+    }
+
     #[test]
     fn hovering_a_link_says_where_it_goes() {
-        use super::link_destination;
         assert_eq!(
             link_destination("https://example.com/a"),
             "https://example.com/a"
@@ -1065,10 +1073,106 @@ mod tests {
             link_destination("mailto:ada@example.com?subject=Hi"),
             "Email ada@example.com"
         );
+        assert_eq!(
+            link_destination("https://example.com/caf%C3%A9?q=a%20b"),
+            "https://example.com/café?q=a%20b"
+        );
         let long = format!("https://example.com/{}", "a".repeat(200));
         let shown = link_destination(&long);
         assert_eq!(shown.chars().count(), 91);
         assert!(shown.starts_with("https://example.com/aaa") && shown.contains('…'));
+    }
+
+    /// A character that shows nothing or reorders the address around it
+    /// stays escaped in the address a hovered link shows, and is escaped
+    /// when the link has it raw, so the address cannot read as another.
+    #[test]
+    fn a_links_address_keeps_invisible_and_bidi_characters_escaped() {
+        let same = |url| (url, url);
+        for (url, shown) in [
+            // Right-to-left override: "…/%E2%80%AEexe.txt" would draw as "…/txt.exe".
+            same("https://example.com/%E2%80%AEexe.txt"),
+            // Right-to-left isolate, left-to-right mark, Arabic letter mark.
+            same("https://example.com/%E2%81%A7a"),
+            same("https://example.com/%E2%80%8Ea"),
+            same("https://example.com/%D8%9Ca"),
+            // Zero-width space and joiner, word joiner, byte order mark.
+            same("https://exa%E2%80%8Bmple.com.example.net/"),
+            same("https://example.com/a%E2%80%8Db"),
+            same("https://example.com/a%E2%81%A0b"),
+            same("https://example.com/a%EF%BB%BFb"),
+            // A soft hyphen, a no-break space, a tag character.
+            same("https://example.com/a%C2%ADb"),
+            same("https://example.com/a%C2%A0b"),
+            same("https://example.com/a%F3%A0%80%A1b"),
+            // Raw in the link, they show escaped too.
+            (
+                "https://example.com/\u{202E}exe.txt",
+                "https://example.com/%E2%80%AEexe.txt",
+            ),
+            (
+                "https://exa\u{200B}mple.com/",
+                "https://exa%E2%80%8Bmple.com/",
+            ),
+            // The letters around them still show as letters.
+            (
+                "https://example.com/caf%C3%A9%E2%80%8B",
+                "https://example.com/café%E2%80%8B",
+            ),
+            (
+                "https://example.com/%D7%A9%D7%9C%D7%95%D7%9D",
+                "https://example.com/שלום",
+            ),
+        ] {
+            assert_eq!(link_destination(url), shown, "{url}");
+        }
+    }
+
+    /// Escaped bytes that make no letter stay as written, each read once,
+    /// with the letters around them still decoded; a long run of them
+    /// takes no longer than a short one, per byte.
+    #[test]
+    fn a_links_address_keeps_malformed_escapes_as_written() {
+        let same = |url| (url, url);
+        for (url, shown) in [
+            same("https://example.com/%FF"),
+            same("https://example.com/%ff%fe"),
+            // A lone lead byte, a cut-short letter, a stray continuation.
+            same("https://example.com/%C3"),
+            same("https://example.com/%E2%82"),
+            same("https://example.com/%A9b"),
+            // Letters next to them still read as letters.
+            ("https://example.com/%FF%C3%A9", "https://example.com/%FFé"),
+            (
+                "https://example.com/caf%c3%a9%E2%82x",
+                "https://example.com/café%E2%82x",
+            ),
+            (
+                "https://example.com/%C3%A9%FF%C3%A9",
+                "https://example.com/é%FFé",
+            ),
+            // A hidden character among them stays escaped as written.
+            same("https://example.com/%FF%e2%80%8b"),
+            // Escaped ASCII, and a `%` that escapes nothing.
+            same("https://example.com/%20%FF%2F%"),
+            ("https://example.com/%ZZ%C3%A9", "https://example.com/%ZZé"),
+        ] {
+            assert_eq!(readable_url(url), shown, "{url}");
+        }
+        // Read from each escape in turn, a run this long took minutes.
+        let long = format!("https://example.com/{}", "%FF".repeat(200_000));
+        let started = std::time::Instant::now();
+        assert_eq!(readable_url(&long), long);
+        let mixed = format!("https://example.com/{}", "%FF%C3%A9".repeat(100_000));
+        assert_eq!(
+            readable_url(&mixed),
+            format!("https://example.com/{}", "%FFé".repeat(100_000))
+        );
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(5),
+            "{:?}",
+            started.elapsed()
+        );
     }
 
     #[test]
@@ -1092,6 +1196,10 @@ mod tests {
     }
 
     use super::*;
+    use gpui_kit::base::v_flex;
+    use gpui_kit::{
+        Context, Entity, Pixels, Point, Render, TestAppContext, VisualTestContext, point, px,
+    };
 
     /// Mattermost puts "Edited" at the end of the last paragraph, or on a
     /// line of its own after a list or code.
@@ -1112,8 +1220,6 @@ mod tests {
             "Ship it [edited](matty-edited:undo)"
         );
     }
-
-    const SERVER: &str = "https://chat.example.com";
 
     /// Only the viewer's own mentions get the filled chip (as in
     /// Mattermost); `@here` and friends only when they notify the viewer.
@@ -1153,143 +1259,30 @@ mod tests {
         let own = OwnMentions::of(&keys).with_marks(["staging*".to_owned()]);
         assert_eq!(&*own.marks, ["Ada", "deploy", "incident", "staging*"]);
     }
-    const TEAMS: &[&str] = &["matty", "design-guild"];
-
-    fn go(url: &str) -> LinkTarget {
-        route(url, Some(SERVER), TEAMS)
-    }
-
-    #[test]
-    fn entities() {
-        assert_eq!(
-            go("matty://channel/town-square"),
-            LinkTarget::Channel {
-                team: None,
-                name: "town-square".into()
-            }
-        );
-        assert_eq!(go("matty://user/ana"), LinkTarget::User("ana".into()));
-        assert_eq!(
-            go("matty://hashtag/release"),
-            LinkTarget::Hashtag("release".into())
-        );
-        assert_eq!(go("matty://special/here"), LinkTarget::Nothing);
-        assert_eq!(go("matty://emoji/tada"), LinkTarget::Nothing);
-        assert_eq!(go("matty://user/"), LinkTarget::Nothing);
-        assert_eq!(
-            go("matty://add-to-channel/c1/u1,u2"),
-            LinkTarget::AddToChannel {
-                channel_id: "c1".into(),
-                user_ids: vec!["u1".into(), "u2".into()],
-            }
-        );
-        assert_eq!(go("matty://add-to-channel/c1/"), LinkTarget::Nothing);
-    }
-
-    #[test]
-    fn permalinks_on_this_server() {
-        let post = "8xk4f1qjtbyzjm7ffwz3ipk3ya";
-        assert_eq!(
-            go(&format!("{SERVER}/matty/pl/{post}")),
-            LinkTarget::Permalink {
-                team: "matty".into(),
-                post_id: post.into()
-            }
-        );
-        // Any team: the post id alone finds the post.
-        assert_eq!(
-            go(&format!("{SERVER}/elsewhere/pl/{post}?x=1#y")),
-            LinkTarget::Permalink {
-                team: "elsewhere".into(),
-                post_id: post.into()
-            }
-        );
-    }
-
-    #[test]
-    fn channel_and_message_urls() {
-        assert_eq!(
-            go(&format!("{SERVER}/design-guild/channels/reviews")),
-            LinkTarget::Channel {
-                team: Some("design-guild".into()),
-                name: "reviews".into()
-            }
-        );
-        assert_eq!(
-            go(&format!("{SERVER}/matty/messages/@ana")),
-            LinkTarget::User("ana".into())
-        );
-        // A team the user is not in: the browser shows it.
-        let other = format!("{SERVER}/other/channels/reviews");
-        assert_eq!(go(&other), LinkTarget::External(other.clone()));
-    }
-
-    #[test]
-    fn a_server_under_a_path() {
-        let server = "https://example.com/mattermost/";
-        assert_eq!(
-            route(
-                "https://example.com/mattermost/matty/pl/abc123",
-                Some(server),
-                TEAMS
-            ),
-            LinkTarget::Permalink {
-                team: "matty".into(),
-                post_id: "abc123".into()
-            }
-        );
-        let outside = "https://example.com/matty/pl/abc123";
-        assert_eq!(
-            route(outside, Some(server), TEAMS),
-            LinkTarget::External(outside.into())
-        );
-    }
-
-    #[test]
-    fn everything_else_opens_in_the_browser() {
-        for url in [
-            "https://github.com/karyalabs/matty",
-            "http://chat.example.com/matty/pl/abc",
-            "https://chat.example.com:8443/matty/pl/abc",
-            "https://chat.example.com/matty/pl/abc/extra",
-            "https://chat.example.com/matty/pl/a%20b",
-            "https://chat.example.com/matty",
-            "mailto:ana@example.com",
-        ] {
-            assert_eq!(go(url), LinkTarget::External(url.into()), "{url}");
-        }
-        // Signed out: no server to compare with.
-        let link = "https://chat.example.com/matty/pl/abc";
-        assert_eq!(route(link, None, TEAMS), LinkTarget::External(link.into()));
-    }
-
-    #[test]
-    fn openings() {
-        let channel = |kind: &str, team: &str, delete_at: i64| matty_api::models::Channel {
-            kind: kind.into(),
-            team_id: team.into(),
-            delete_at,
-            ..Default::default()
+    #[gpui_kit::test]
+    fn only_emoji_that_show_as_emoji_are_large(cx: &mut TestAppContext) {
+        cx.update(crate::init_for_tests);
+        let large = |body: &str, cx: &mut TestAppContext| {
+            let body: SharedString = body.to_owned().into();
+            cx.update(|cx| cached_source(&body, &ChannelMentions::default(), cx).1)
         };
-        let shown = true;
-        assert_eq!(opening(&channel("O", "t1", 0), true, shown), Opening::Open);
-        assert_eq!(opening(&channel("O", "t1", 0), false, shown), Opening::Join);
-        // Another of the user's teams: open or join there.
-        assert_eq!(opening(&channel("O", "t2", 0), true, shown), Opening::Open);
-        assert_eq!(opening(&channel("O", "t2", 0), false, shown), Opening::Join);
+        let smiles = [":)"; 20].join(" ");
+        assert!(large(&smiles, cx));
+        assert!(large(":tada:", cx));
+        // With formatting off, codes and emoticons stay as they were typed.
+        cx.update(|cx| crate::settings::change(cx, |s| s.formatting = false));
+        assert!(!large(&smiles, cx));
+        assert!(!large(":tada:", cx));
+        assert!(large("🎉", cx));
+    }
+
+    #[test]
+    fn a_plain_body_keeps_the_servers_offer_a_link() {
+        let offer = "Would you like to [add them](matty://add-to-channel/c1/u1)?";
         assert_eq!(
-            opening(&channel("O", "t3", 0), false, false),
-            Opening::OtherTeam
+            plain_source(&format!("*Ada* was not told.\n\n{offer}")),
+            format!("\\*Ada\\* was not told\\.\n\n{offer}")
         );
-        assert_eq!(
-            opening(&channel("P", "t1", 0), false, shown),
-            Opening::Closed
-        );
-        assert_eq!(
-            opening(&channel("O", "t1", 5), false, shown),
-            Opening::Closed
-        );
-        assert_eq!(opening(&channel("D", "", 0), false, shown), Opening::Closed);
     }
 
     #[test]
@@ -1309,6 +1302,7 @@ mod tests {
             "see https://a.com/x \\\nnext"
         );
         assert!(!plain_source("    indented").starts_with(' '));
+        assert_eq!(plain_source("hi\n"), "hi");
     }
 
     #[test]
@@ -1357,7 +1351,7 @@ mod tests {
     /// #788: a stored body's source is made once and handed back as the
     /// same string, until the custom emoji list changes.
     #[gpui_kit::test]
-    fn a_bodys_source_is_made_once(cx: &mut gpui_kit::TestAppContext) {
+    fn a_bodys_source_is_made_once(cx: &mut TestAppContext) {
         let emoji = crate::emoji::CustomEmoji::default();
         cx.update(|cx| cx.set_global(emoji.clone()));
         // Long enough to live on the heap rather than inline.
@@ -1390,7 +1384,7 @@ mod tests {
     /// public channel the user is not in, one renamed or archived since).
     /// Anything else, "it took ~12 years", stays the text it was written as.
     #[gpui_kit::test]
-    fn only_known_channels_link(cx: &mut gpui_kit::TestAppContext) {
+    fn only_known_channels_link(cx: &mut TestAppContext) {
         let names = ChannelNames::default();
         names.set(
             [
@@ -1401,11 +1395,10 @@ mod tests {
         );
         cx.update(|cx| cx.set_global(names.clone()));
         let mentioned = ChannelMentions::named(&[("design-review", "Design Review")]);
-        let source =
-            |body: &str, mentioned: &ChannelMentions, cx: &mut gpui_kit::TestAppContext| {
-                let body: SharedString = body.to_owned().into();
-                cx.update(|cx| cached_source(&body, mentioned, cx).0.to_string())
-            };
+        let source = |body: &str, mentioned: &ChannelMentions, cx: &mut TestAppContext| {
+            let body: SharedString = body.to_owned().into();
+            cx.update(|cx| cached_source(&body, mentioned, cx).0.to_string())
+        };
         let none = ChannelMentions::default();
         assert_eq!(
             source("it took ~12 years", &none, cx),
@@ -1435,25 +1428,6 @@ mod tests {
         );
     }
 
-    /// The composer's preview links a channel mention as the message will.
-    #[gpui_kit::test]
-    fn the_preview_links_only_known_channels(cx: &mut gpui_kit::TestAppContext) {
-        let names = ChannelNames::default();
-        names.set([("town-square".to_owned(), "Town Square".to_owned())].into());
-        cx.update(|cx| cx.set_global(names));
-        let source = cx.update(|cx| {
-            resolve_channels(
-                &body_source("~12 and ~town-square", true, &|_| false),
-                cx.try_global::<ChannelNames>(),
-                &ChannelMentions::default(),
-            )
-        });
-        assert_eq!(
-            source,
-            "\\~12 and [~Town Square](matty://channel/town-square)"
-        );
-    }
-
     /// The server's `channel_mentions`, by name, with their display names.
     #[test]
     fn a_posts_channel_mentions_come_from_the_server() {
@@ -1478,67 +1452,335 @@ mod tests {
         );
     }
 
-    /// A message body drawing one Markdown image, for the tests below.
-    struct Body;
+    /// `body` as a message draws it.
+    fn drawn(
+        id: &'static str,
+        body: &str,
+        edited: Option<EditedMark>,
+        cx: &mut gpui_kit::App,
+    ) -> gpui_kit::Div {
+        div().w(px(800.)).child(message_body(
+            id,
+            &body.to_string().into(),
+            &[("https://cdn.example.com/chart.png".into(), 1200, 600)],
+            |_, _, _| {},
+            None,
+            &OwnMentions::default(),
+            edited,
+            &ChannelMentions::default(),
+            INLINE_IMAGE_MAX_WIDTH,
+            cx,
+        ))
+    }
 
-    impl gpui_kit::Render for Body {
-        fn render(
-            &mut self,
-            _: &mut gpui_kit::Window,
-            cx: &mut gpui_kit::Context<Self>,
-        ) -> impl gpui_kit::IntoElement {
-            use gpui_kit::{ParentElement as _, Styled as _};
-            gpui_kit::div().w(gpui_kit::px(800.)).child(message_body(
-                "body",
-                &"![chart](https://cdn.example.com/chart.png)".into(),
-                &[("https://cdn.example.com/chart.png".into(), 1200, 600)],
-                |_, _, _| {},
-                None,
-                &OwnMentions::default(),
-                None,
-                &ChannelMentions::default(),
-                INLINE_IMAGE_MAX_WIDTH,
-                cx,
-            ))
+    /// One message body in a window of its own, for the tests below.
+    struct Body {
+        text: &'static str,
+        edited: bool,
+        width: f32,
+    }
+
+    impl Render for Body {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            use gpui_kit::{InteractiveElement as _, Styled as _};
+            let mark = self.edited.then(|| EditedMark::new(None));
+            let body = drawn("body", self.text, mark, cx).w(px(self.width));
+            crate::ui::markdown::selection_root("root").child(body.debug_selector(|| "body".into()))
         }
     }
 
-    /// A message with an emoji, for the test below.
-    struct Emoji;
+    /// `text` in a [`Body`], `width` wide, drawn once.
+    fn body(
+        cx: &mut TestAppContext,
+        text: &'static str,
+        edited: bool,
+        width: f32,
+    ) -> VisualTestContext {
+        let window = cx.add_window(|_, _| Body {
+            text,
+            edited,
+            width,
+        });
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        cx
+    }
 
-    impl gpui_kit::Render for Emoji {
-        fn render(
-            &mut self,
-            _: &mut gpui_kit::Window,
-            cx: &mut gpui_kit::Context<Self>,
-        ) -> impl gpui_kit::IntoElement {
-            use gpui_kit::{ParentElement as _, Styled as _};
-            gpui_kit::div().w(gpui_kit::px(800.)).child(message_body(
-                "body",
-                &"Shipping it :tada: today".into(),
-                &[],
-                |_, _, _| {},
-                None,
-                &OwnMentions::default(),
-                None,
-                &ChannelMentions::default(),
-                INLINE_IMAGE_MAX_WIDTH,
-                cx,
-            ))
+    /// A transcript of a message that is one link, a message of plain text
+    /// and an image, and the line under its composer that shows where a
+    /// hovered link goes; a dialog over the transcript with a link in its
+    /// preview, and a preview under the line with another.
+    struct LinkPane {
+        status: Entity<crate::link_status::LinkStatus>,
+    }
+
+    impl Render for LinkPane {
+        fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            use gpui_kit::{InteractiveElement as _, ParentElement as _, Styled as _};
+            let message = |id: &'static str, body: &str, cx: &mut Context<Self>| {
+                drawn(id, body, None, cx).debug_selector(move || id.into())
+            };
+            v_flex()
+                .size_full()
+                .relative()
+                .child(
+                    div()
+                        .flex_1()
+                        .relative()
+                        .child(self.status.read(cx).area())
+                        .child(message(
+                            "link-message",
+                            "[the release notes](https://example.com/caf%C3%A9/notes)",
+                            cx,
+                        ))
+                        .child(message(
+                            "text-message",
+                            "Another message, with plain words in it.",
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .w(px(200.))
+                                .h(px(100.))
+                                .debug_selector(|| "image".into()),
+                        ),
+                )
+                .child(
+                    div()
+                        .h(px(20.))
+                        .relative()
+                        .debug_selector(|| "line-under-composer".into())
+                        .child(self.status.clone()),
+                )
+                .child(message(
+                    "preview-message",
+                    "[the preview's link](https://example.com/preview)",
+                    cx,
+                ))
+                .child(
+                    div()
+                        .absolute()
+                        .top(px(0.))
+                        .right(px(0.))
+                        .w(px(300.))
+                        .h(px(200.))
+                        .id("dialog")
+                        .occlude()
+                        .child(message(
+                            "dialog-message",
+                            "[the dialog's link](https://example.com/dialog)",
+                            cx,
+                        )),
+                )
+        }
+    }
+
+    /// As browsers do, hovering a link shows where it goes at the bottom
+    /// left, on the line under the composer, and moving off it takes it
+    /// away: onto another message's text, onto an image, or out of the
+    /// transcript. A scroll does too (`link_status`'s own test).
+    #[gpui_kit::test]
+    fn hovering_a_link_shows_its_address_under_the_composer(cx: &mut TestAppContext) {
+        cx.update(crate::init_for_tests);
+        let (_, cx) = link_pane(cx);
+        let draw = |cx: &mut VisualTestContext| {
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+        };
+        let shown = |at: Point<Pixels>, cx: &mut VisualTestContext| {
+            cx.simulate_mouse_move(at, None, Default::default());
+            draw(cx);
+            cx.debug_bounds("link-status")
+        };
+        let size = cx.update(|window, _| window.viewport_size());
+        let away = point(px(900.), size.height / 2.);
+        assert!(shown(away, cx).is_none());
+        let link_message = cx.debug_bounds("link-message").unwrap();
+        let link = point(link_message.left() + px(20.), link_message.center().y);
+        let text = cx.debug_bounds("text-message").unwrap().center();
+        let image = cx.debug_bounds("image").unwrap().center();
+
+        let pill = shown(link, cx).expect("the link's address shows");
+        let line = cx.debug_bounds("line-under-composer").unwrap();
+        assert_eq!(pill.left(), line.left(), "{pill:?} on {line:?}");
+        assert_eq!((pill.top(), pill.bottom()), (line.top(), line.bottom()));
+        assert!(
+            pill.size.width < line.size.width,
+            "the line's end stays clear"
+        );
+
+        assert!(shown(text, cx).is_none(), "onto another message's text");
+        assert!(shown(link, cx).is_some());
+        assert!(shown(image, cx).is_none(), "onto an image");
+        assert!(shown(link, cx).is_some());
+        assert!(shown(away, cx).is_none(), "out of the transcript");
+        assert!(shown(link, cx).is_some());
+    }
+
+    fn link_pane(cx: &mut TestAppContext) -> (Entity<LinkPane>, &mut VisualTestContext) {
+        use gpui_kit::AppContext as _;
+        cx.add_window_view(|window, cx| LinkPane {
+            status: cx.new(|cx| crate::link_status::LinkStatus::new(window, cx)),
+        })
+    }
+
+    /// A link outside the transcript keeps its tooltip, as no line says
+    /// where it goes: in a dialog's preview drawn over the transcript (as
+    /// Channel settings'), or in a preview elsewhere. One in the
+    /// transcript has the line instead.
+    #[gpui_kit::test]
+    fn a_link_outside_a_transcript_keeps_its_tooltip(cx: &mut TestAppContext) {
+        cx.update(crate::init_for_tests);
+        let (_, cx) = link_pane(cx);
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        // Hovers the link at the start of `message`: (the line, a tooltip).
+        let hover = |message: &'static str, cx: &mut VisualTestContext| {
+            let away = point(px(900.), px(260.));
+            cx.simulate_mouse_move(away, None, Default::default());
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            let bounds = cx.debug_bounds(message).expect("the message is drawn");
+            let at = point(bounds.left() + px(20.), bounds.center().y);
+            cx.simulate_mouse_move(at, None, Default::default());
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.executor()
+                .advance_clock(std::time::Duration::from_millis(1000));
+            cx.run_until_parked();
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            (
+                cx.debug_bounds("link-status").is_some(),
+                cx.debug_bounds("tooltip-label").is_some(),
+            )
+        };
+        assert_eq!(
+            hover("link-message", cx),
+            (true, false),
+            "in the transcript"
+        );
+        assert_eq!(
+            hover("dialog-message", cx),
+            (false, true),
+            "in a dialog over it"
+        );
+        assert_eq!(hover("preview-message", cx), (false, true), "in a preview");
+    }
+
+    /// Two columns, a header and a row for each of `cells`, whose keyword is
+    /// "deploy": what each cell is drawn as. `None` for a Markdown view of its
+    /// own, else the text.
+    fn drawn_cells(cells: &[&str], cx: &mut TestAppContext) -> Vec<Option<String>> {
+        struct Table(SharedString);
+        impl Render for Table {
+            fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+                message_body(
+                    "table",
+                    &self.0,
+                    &[],
+                    |_, _, _| {},
+                    None,
+                    &OwnMentions::default().with_marks(["deploy".to_owned()]),
+                    None,
+                    &ChannelMentions::named(&[("town-square", "Town Square")]),
+                    INLINE_IMAGE_MAX_WIDTH,
+                    cx,
+                )
+            }
+        }
+        let rows: String = cells
+            .iter()
+            .enumerate()
+            .map(|(row, cell)| format!("| {row} | {cell} |\n"))
+            .collect();
+        let body = format!("| Row | Cell |\n| --- | --- |\n{rows}");
+        cx.update(crate::init_for_tests);
+        let emoji = crate::emoji::CustomEmoji::default();
+        emoji.set(&[matty_api::models::Emoji {
+            name: "party_matty".into(),
+            ..Default::default()
+        }]);
+        cx.update(|cx| cx.set_global(emoji));
+        let window = cx.add_window(move |_, _| Table(body.into()));
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_accessibility_activation();
+        cx.run_until_parked();
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let tree = cx
+            .update(|window, _| window.debug_a11y_tree_json())
+            .expect("an accessibility tree");
+        let tree: serde_json::Value = serde_json::from_str(&tree).expect("JSON");
+        let nodes = tree["nodes"].as_object().expect("nodes");
+        (0..cells.len())
+            .map(|row| {
+                let end = format!("md-cell-0-{}-1\")", row + 1);
+                let cell = |role: &str| {
+                    nodes.values().find(|node| {
+                        let id = node["element_id"].as_str().unwrap_or_default();
+                        id.ends_with(&end) && node["aria"]["role"] == role
+                    })
+                };
+                let text = cell("Label").map(|text| text["aria"]["value"].to_string());
+                assert_ne!(text.is_some(), cell("Document").is_some(), "{end}: {tree}");
+                text
+            })
+            .collect()
+    }
+
+    /// A table can have hundreds of cells, and a Markdown view for each is
+    /// slow. A cell without anything to click, load or color is drawn as text.
+    #[gpui_kit::test]
+    fn a_table_cell_of_plain_text_is_no_view(cx: &mut TestAppContext) {
+        let cells = [
+            ("words", "words"),
+            ("**bold** *it* ~~gone~~", "bold it gone"),
+            ("it took ~12 years", "it took ~12 years"),
+            ("no :such_emoji: here", "no :such_emoji: here"),
+            (r"a \| b \*c\* \@d", "a | b *c* @d"),
+            ("1 &lt; 2", "1 < 2"),
+            ("<b>as typed</b>", "<b>as typed</b>"),
+            ("1. one", "1. one"),
+            ("שלום עולם", "שלום עולם"),
+        ];
+        let drawn = drawn_cells(&cells.map(|(cell, _)| cell), cx);
+        assert_eq!(drawn, cells.map(|(_, text)| Some(format!("{text:?}"))));
+    }
+
+    /// Everything the message's plugins and link handling act on keeps its
+    /// view in a table cell.
+    #[gpui_kit::test]
+    fn a_table_cell_with_more_than_plain_text_keeps_its_view(cx: &mut TestAppContext) {
+        let cells = [
+            "see [run 7](https://ci.example.com/7)",
+            "https://ci.example.com/7",
+            "www.example.com",
+            "ops@example.com",
+            "@priya",
+            "~town-square",
+            "#release",
+            ":tada:",
+            "🎉",
+            ":)",
+            ":party_matty:",
+            "`code`",
+            "**a `nested` one**",
+            "the deploy is done",
+            "![chart](https://cdn.example.com/chart.png)",
+            "$x^2$",
+        ];
+        let drawn = drawn_cells(&cells, cx);
+        for (cell, drawn) in cells.iter().zip(drawn) {
+            assert_eq!(drawn, None, "{cell}");
         }
     }
 
     /// As in Mattermost, hovering an emoji in a message shows it large
     /// over its `:name:`.
     #[gpui_kit::test]
-    fn hovering_an_emoji_names_it(cx: &mut gpui_kit::TestAppContext) {
-        cx.update(|cx| {
-            crate::ui::theme::init(cx);
-            crate::settings::SettingsStore::init(None, cx);
-        });
-        let window = cx.add_window(|_, _| Emoji);
-        let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+    fn hovering_an_emoji_names_it(cx: &mut TestAppContext) {
+        cx.update(crate::init_for_tests);
+        let mut cx = body(cx, "Shipping it :tada: today", false, 800.);
         let emoji = cx
             .debug_bounds("markdown-emoji-tada")
             .expect("the emoji is drawn as one");
@@ -1551,31 +1793,97 @@ mod tests {
         assert!(cx.debug_bounds("anchored-tooltip").is_some());
     }
 
+    /// The "Edited" marker after an edited message's words is never copied,
+    /// not even as the link that carries it.
+    #[gpui_kit::test]
+    fn the_edited_marker_is_not_copied(cx: &mut TestAppContext) {
+        cx.update(crate::init_for_tests);
+        let mut cx = body(cx, "Ship it after the **review**", true, 800.);
+        // Across the whole line and past its end, over the marker.
+        let (start, end) = (point(px(1.), px(10.)), point(px(790.), px(10.)));
+        cx.simulate_mouse_down(start, gpui_kit::MouseButton::Left, Default::default());
+        cx.simulate_mouse_move(
+            point(px(40.), px(10.)),
+            Some(gpui_kit::MouseButton::Left),
+            Default::default(),
+        );
+        cx.simulate_mouse_move(end, Some(gpui_kit::MouseButton::Left), Default::default());
+        cx.simulate_mouse_up(end, gpui_kit::MouseButton::Left, Default::default());
+        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let copied = cx.update(crate::ui::message::selection_copy_text);
+        assert_eq!(copied.trim(), "Ship it after the review");
+    }
+
+    /// A triple click selects the line under the pointer, between the
+    /// message's line breaks and across the rows it wraps to, not the whole
+    /// message, as Mattermost's web app does.
+    #[gpui_kit::test]
+    fn a_triple_click_selects_one_line_of_a_message(cx: &mut TestAppContext) {
+        use gpui_kit::{MouseButton, MouseDownEvent, MouseUpEvent};
+        cx.update(crate::init_for_tests);
+        // The middle line is long enough to wrap.
+        let text =
+            "First line\nA second line that goes on until it wraps onto more rows\nLast line";
+        let mut cx = body(cx, text, false, 220.);
+        let body = cx.debug_bounds("body").expect("the message is drawn");
+        let mut triple_click = |at: Point<Pixels>| {
+            for click_count in 1..=3 {
+                cx.simulate_event(MouseDownEvent {
+                    position: at,
+                    modifiers: Default::default(),
+                    button: MouseButton::Left,
+                    click_count,
+                    first_mouse: false,
+                });
+                cx.simulate_event(MouseUpEvent {
+                    position: at,
+                    modifiers: Default::default(),
+                    button: MouseButton::Left,
+                    click_count,
+                });
+            }
+            cx.update(|window, cx| window.draw(cx).clear(cx));
+            cx.update(crate::ui::message::selection_copy_text)
+                .trim()
+                .to_string()
+        };
+        let x = body.left() + px(20.);
+        assert_eq!(triple_click(point(x, body.top() + px(6.))), "First line");
+        // The middle of the body is on the wrapped line, whatever its rows.
+        assert_eq!(
+            triple_click(point(x, body.center().y)),
+            "A second line that goes on until it wraps onto more rows"
+        );
+        assert_eq!(triple_click(point(x, body.bottom() - px(6.))), "Last line");
+    }
+
     /// #159: under "Load remote images: Ask" an inline image is a
     /// click-to-load placeholder in the box the server measured, and a
     /// click loads it.
     #[gpui_kit::test]
-    fn an_inline_image_waits_in_its_own_box(cx: &mut gpui_kit::TestAppContext) {
+    fn an_inline_image_waits_in_its_own_box(cx: &mut TestAppContext) {
         let fetched = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
         let log = fetched.clone();
         cx.update(|cx| {
-            crate::ui::theme::init(cx);
-            crate::settings::SettingsStore::init(None, cx);
+            crate::init_for_tests(cx);
             cx.set_global(crate::remote_images::RemoteImages::new(
                 std::rc::Rc::new(move |url: &str| log.borrow_mut().push(url.to_owned())),
                 true,
             ));
         });
-        let window = cx.add_window(|_, _| Body);
-        let mut cx = gpui_kit::VisualTestContext::from_window(window.into(), cx);
-        cx.update(|window, cx| window.draw(cx).clear(cx));
+        let mut cx = body(
+            cx,
+            "![chart](https://cdn.example.com/chart.png)",
+            false,
+            800.,
+        );
         let placeholder = cx
             .debug_bounds("markdown-image-placeholder")
             .expect("a placeholder, not the alt text");
         // 1200 by 600, scaled to fit 480 by 500.
         assert_eq!(
             (placeholder.size.width, placeholder.size.height),
-            (gpui_kit::px(480.), gpui_kit::px(240.))
+            (px(480.), px(240.))
         );
         assert!(fetched.borrow().is_empty(), "nothing loads on its own");
         cx.simulate_click(placeholder.center(), Default::default());

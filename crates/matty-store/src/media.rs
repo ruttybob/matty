@@ -7,7 +7,7 @@
 //! eviction. Decoding to an image is the caller's job.
 
 use std::fs;
-use std::io::{ErrorKind, Write as _};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use rusqlite::{Connection, OptionalExtension as _, params};
@@ -125,12 +125,12 @@ impl MediaCache {
         if let Some(parent) = path.parent() {
             fs::create_dir_all(parent)?;
         }
+        // Not flushed: on a slow disk that takes tens of milliseconds, a
+        // page of pictures would hold up the sync thread for seconds, and
+        // the server still has them. [`Self::get_untouched`] drops what a
+        // power cut leaves unfinished.
         let partial = path.with_extension("partial");
-        {
-            let mut file = fs::File::create(&partial)?;
-            file.write_all(bytes)?;
-            file.sync_all()?;
-        }
+        fs::write(&partial, bytes)?;
         fs::rename(&partial, &path)?;
         Ok(())
     }
@@ -195,10 +195,10 @@ impl MediaCache {
         Ok(())
     }
 
-    /// The item under `key`, marking it used. A missing or damaged file
-    /// (wrong size) drops the entry and returns `None`, so the caller fetches
-    /// it again.
-    pub fn get(&self, conn: &Connection, key: &str) -> Result<Option<Media>> {
+    /// The item under `key`, without updating `accessed_at` so callers can
+    /// flush LRU touches in batches via [`Self::touch_batch`]. A missing or
+    /// damaged file drops the entry and returns `None`.
+    pub fn get_untouched(&self, conn: &Connection, key: &str) -> Result<Option<Media>> {
         matty_api::rt::assert_off_ui_thread("reading the media cache");
         let Some((relative, size, content_type)) = conn
             .prepare_cached("SELECT path, size, content_type FROM media WHERE key = ?1")?
@@ -214,25 +214,36 @@ impl MediaCache {
             return Ok(None);
         };
         let bytes = match self.read(conn, key, &relative)? {
-            Some(bytes) if i64::try_from(bytes.len()).ok() == Some(size) => bytes,
+            Some(bytes) if i64::try_from(bytes.len()).ok() == Some(size) && !cut_off(&bytes) => {
+                bytes
+            }
             _ => {
                 self.remove(conn, key)?;
                 return Ok(None);
             }
         };
-        conn.prepare_cached("UPDATE media SET accessed_at = ?2 WHERE key = ?1")?
-            .execute(params![key, next_access(conn)?])?;
         Ok(Some(Media {
             bytes,
             content_type,
         }))
     }
 
-    /// Whether `key` is indexed, without reading or touching it.
-    pub fn contains(&self, conn: &Connection, key: &str) -> Result<bool> {
-        Ok(conn
-            .prepare_cached("SELECT EXISTS (SELECT 1 FROM media WHERE key = ?1)")?
-            .query_row([key], |row| row.get(0))?)
+    /// Marks `keys` as recently accessed in order inside a single savepoint.
+    pub fn touch_batch(&self, conn: &Connection, keys: &[String]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        matty_api::rt::assert_off_ui_thread("updating media cache access times");
+        in_savepoint(conn, || {
+            let mut stamp = next_access(conn)?;
+            let mut stmt =
+                conn.prepare_cached("UPDATE media SET accessed_at = ?2 WHERE key = ?1")?;
+            for key in keys {
+                stmt.execute(params![key, stamp])?;
+                stamp = stamp.saturating_add(1);
+            }
+            Ok(())
+        })
     }
 
     /// Drops `key` and its file.
@@ -240,6 +251,31 @@ impl MediaCache {
         conn.prepare_cached("DELETE FROM media WHERE key = ?1")?
             .execute([key])?;
         self.delete(conn, key)
+    }
+
+    /// Drops all `keys` from the index inside a single savepoint and removes
+    /// their backing files (or `media_bytes` rows).
+    pub fn remove_batch(&self, conn: &Connection, keys: &[String]) -> Result<()> {
+        if keys.is_empty() {
+            return Ok(());
+        }
+        in_savepoint(conn, || {
+            for key in keys {
+                conn.prepare_cached("DELETE FROM media WHERE key = ?1")?
+                    .execute([key])?;
+                if self.dir.is_none() {
+                    self.delete(conn, key)?;
+                }
+            }
+            Ok(())
+        })?;
+        // Files go once the index has let go of them.
+        if self.dir.is_some() {
+            for key in keys {
+                self.delete(conn, key)?;
+            }
+        }
+        Ok(())
     }
 
     /// Index entries oldest access first, as (key, size), for eviction.
@@ -255,10 +291,10 @@ impl MediaCache {
     /// Drops every entry and its file; returns how many went.
     pub fn clear(&self, conn: &Connection) -> Result<usize> {
         let entries = self.least_recent(conn)?;
-        for (key, _) in &entries {
-            self.remove(conn, key)?;
-        }
-        Ok(entries.len())
+        let keys: Vec<String> = entries.into_iter().map(|(key, _)| key).collect();
+        let count = keys.len();
+        self.remove_batch(conn, &keys)?;
+        Ok(count)
     }
 
     /// Bytes indexed in the cache.
@@ -267,6 +303,26 @@ impl MediaCache {
             .prepare_cached("SELECT COALESCE(SUM(size), 0) FROM media")?
             .query_row([], |row| row.get(0))?)
     }
+}
+
+/// Whether a power cut kept the end of `bytes` from the disk: Windows then
+/// gives the file its full size with zeros at the end. No usual picture
+/// ends in this many; one that does is only fetched again.
+fn cut_off(bytes: &[u8]) -> bool {
+    bytes.len() >= 64 && bytes.iter().rev().take(64).all(|byte| *byte == 0)
+}
+
+/// Runs `write` in a savepoint, so it happens whole or not at all inside
+/// the caller's transaction or without one.
+fn in_savepoint(conn: &Connection, write: impl FnOnce() -> Result<()>) -> Result<()> {
+    conn.execute_batch("SAVEPOINT media_batch")?;
+    let result = write();
+    if result.is_err() {
+        let _ = conn.execute_batch("ROLLBACK TO SAVEPOINT media_batch");
+    }
+    let released = conn.execute_batch("RELEASE SAVEPOINT media_batch");
+    result?;
+    Ok(released?)
 }
 
 /// The access stamp for now: the local clock in ms, but always after the
@@ -294,14 +350,8 @@ fn relative_path(key: &str) -> String {
     format!("{kind}/{name}")
 }
 
-/// Where an account's media lives: `<cache>/Matty/media/<account>`, named
-/// like its database.
-pub fn default_dir(server: &url::Url, user_id: &str) -> Option<PathBuf> {
-    dir_for_key(&crate::account_key(server, user_id))
-}
-
-/// Where the media for the account `key` lives, as [`default_dir`] puts
-/// it; `None` for a key [`crate::account_key`] could not have made.
+/// Where the media for the account `key` lives,
+/// `<cache>/Matty/media/<account>`; `None` for a key [`crate::account_key`] could not have made.
 pub fn dir_for_key(key: &str) -> Option<PathBuf> {
     if !crate::is_account_key(key) {
         return None;

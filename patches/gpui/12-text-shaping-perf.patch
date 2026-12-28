@@ -1,0 +1,680 @@
+diff --git a/crates/gpui/src/elements/text.rs b/crates/gpui/src/elements/text.rs
+index 0a6e8b8f7a1777386ef5c83346052875738ed10a..26c54bff9c914b50f4d351ca2139ad7b1f28d37f 100644
+--- a/crates/gpui/src/elements/text.rs
++++ b/crates/gpui/src/elements/text.rs
+@@ -707,13 +707,12 @@ impl TextMeasure {
+             return size;
+         }
+ 
++        let mut reused_unclipped = None;
+         let (text, runs) = if let Some(truncate_width) = truncate_width {
+-            // Taking a wrapper from the pool locks it twice and moves its
+-            // character width cache around, so only do it when truncating.
+-            let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+             if let Some(max_lines) = text_style.line_clamp
+                 && let Some(wrap_width) = wrap_width
+             {
++                let mut line_wrapper = cx.text_system().line_wrapper(text_style.font(), font_size);
+                 line_wrapper.truncate_wrapped_line(
+                     text.clone(),
+                     wrap_width,
+@@ -722,29 +721,35 @@ impl TextMeasure {
+                     &runs,
+                     truncate_from,
+                 )
+-            } else if let Some(unclipped) = window
+-                .text_system()
+-                .shape_text(text.clone(), font_size, &runs, None, None)
+-                .log_err()
+-                && unclipped
+-                    .iter()
+-                    .all(|line| line.size(line_height).width <= truncate_width)
+-            {
+-                // The truncation decision below sums per-character advances,
+-                // which overestimates the shaped width (no kerning), truncating
+-                // text that fits exactly in its measured width. Skip truncation
+-                // whenever the honestly-shaped text fits; the shaping result
+-                // comes from the line layout cache when the same text was
+-                // already measured untruncated this frame.
+-                (text.clone(), Cow::Borrowed(runs.as_slice()))
+             } else {
+-                line_wrapper.truncate_line(
+-                    text.clone(),
+-                    truncate_width,
+-                    &truncation_affix,
+-                    &runs,
+-                    truncate_from,
+-                )
++                let ascii_single_line = text.is_ascii() && !text.contains('\n');
++                let approx_width = f32::from(font_size) * (text.len() as f32);
++                let clearly_overflows = ascii_single_line
++                    && approx_width * 0.25 > f32::from(truncate_width) * 1.25;
++                if !clearly_overflows
++                    && let Some(unclipped) = window
++                        .text_system()
++                        .shape_text(text.clone(), font_size, &runs, None, None)
++                        .log_err()
++                    && unclipped
++                        .iter()
++                        .all(|line| line.size(line_height).width <= truncate_width)
++                {
++                    if wrap_width.is_none() && text_style.line_clamp.is_none() {
++                        reused_unclipped = Some((unclipped, text.len()));
++                    }
++                    (text.clone(), Cow::Borrowed(runs.as_slice()))
++                } else {
++                    let mut line_wrapper =
++                        cx.text_system().line_wrapper(text_style.font(), font_size);
++                    line_wrapper.truncate_line(
++                        text.clone(),
++                        truncate_width,
++                        &truncation_affix,
++                        &runs,
++                        truncate_from,
++                    )
++                }
+             }
+         } else {
+             (text.clone(), Cow::Borrowed(runs.as_slice()))
+@@ -752,18 +757,22 @@ impl TextMeasure {
+         let len = text.len();
+ 
+         // Text that fails to shape is measured as empty.
+-        let (lines, len) = window
+-            .text_system()
+-            .shape_text(
+-                text,
+-                font_size,
+-                &runs,
+-                wrap_width,            // Wrap if we know the width.
+-                text_style.line_clamp, // Limit the number of lines if line_clamp is set.
+-            )
+-            .log_err()
+-            .map(|lines| (lines, len))
+-            .unwrap_or_default();
++        let (lines, len) = if let Some(reused) = reused_unclipped {
++            reused
++        } else {
++            window
++                .text_system()
++                .shape_text(
++                    text,
++                    font_size,
++                    &runs,
++                    wrap_width,            // Wrap if we know the width.
++                    text_style.line_clamp, // Limit the number of lines if line_clamp is set.
++                )
++                .log_err()
++                .map(|lines| (lines, len))
++                .unwrap_or_default()
++        };
+ 
+         let mut size: Size<Pixels> = Size::default();
+         for line in &lines {
+diff --git a/crates/gpui/src/text_system.rs b/crates/gpui/src/text_system.rs
+index b42d7622f4ebbc8026f083a4bc2a198fbfb83e46..82552cc04138a795a8fd194cc9b5b67e976321ed 100644
+--- a/crates/gpui/src/text_system.rs
++++ b/crates/gpui/src/text_system.rs
+@@ -840,18 +840,18 @@ impl WindowTextSystem {
+         let max_wrap_lines = line_clamp;
+         let mut wrapped_lines = 0;
+ 
+-        let mut process_line = |line_text: SharedString, line_start, line_end| {
++        let mut process_line = |line_text: &str, owned_text: Option<SharedString>| {
+             font_runs.clear();
+ 
+             let mut decoration_runs = <Vec<DecorationRun>>::new();
+-            let mut run_start = line_start;
+-            while run_start < line_end {
++            let mut remaining = line_text.len();
++            while remaining > 0 {
+                 let Some(run) = runs.peek_mut() else {
+                     log::warn!("`TextRun`s do not cover the entire to be shaped text");
+                     break;
+                 };
+ 
+-                let run_len_within_line = cmp::min(line_end - run_start, run.len);
++                let run_len_within_line = cmp::min(remaining, run.len);
+ 
+                 let decoration_changed = if let Some(last_run) = decoration_runs.last_mut()
+                     && last_run.color == run.color
+@@ -890,16 +890,27 @@ impl WindowTextSystem {
+                 if run.len == 0 {
+                     runs.next();
+                 }
+-                run_start += run_len_within_line;
++                remaining -= run_len_within_line;
+             }
+ 
+-            let layout = self.line_layout_cache.layout_wrapped_line(
+-                &line_text,
+-                font_size,
+-                &font_runs,
+-                wrap_width,
+-                max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines)),
+-            );
++            let (line_text, layout) = if let Some(owned) = owned_text {
++                let (_, layout) = self.line_layout_cache.layout_wrapped_line(
++                    &owned,
++                    font_size,
++                    &font_runs,
++                    wrap_width,
++                    max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines)),
++                );
++                (owned, layout)
++            } else {
++                self.line_layout_cache.layout_wrapped_line(
++                    line_text,
++                    font_size,
++                    &font_runs,
++                    wrap_width,
++                    max_wrap_lines.map(|max| max.saturating_sub(wrapped_lines)),
++                )
++            };
+             wrapped_lines += layout.wrap_boundaries.len();
+ 
+             lines.push(WrappedLine {
+@@ -919,33 +930,17 @@ impl WindowTextSystem {
+ 
+         let mut split_lines = text.split('\n');
+ 
+-        // Special case single lines to prevent allocating a sharedstring
++        // Special case single lines to avoid allocating a SharedString.
+         if let Some(first_line) = split_lines.next()
+             && let Some(second_line) = split_lines.next()
+         {
+-            let mut line_start = 0;
+-            process_line(
+-                SharedString::new(first_line),
+-                line_start,
+-                line_start + first_line.len(),
+-            );
+-            line_start += first_line.len() + '\n'.len_utf8();
+-            process_line(
+-                SharedString::new(second_line),
+-                line_start,
+-                line_start + second_line.len(),
+-            );
++            process_line(first_line, None);
++            process_line(second_line, None);
+             for line_text in split_lines {
+-                line_start += line_text.len() + '\n'.len_utf8();
+-                process_line(
+-                    SharedString::new(line_text),
+-                    line_start,
+-                    line_start + line_text.len(),
+-                );
++                process_line(line_text, None);
+             }
+         } else {
+-            let end = text.len();
+-            process_line(text, 0, end);
++            process_line(&text, Some(text.clone()));
+         }
+ 
+         self.font_runs_buffer.set(font_runs);
+diff --git a/crates/gpui/src/text_system/line_layout.rs b/crates/gpui/src/text_system/line_layout.rs
+index 43c5bff2ce976ffece389fbab310f876f481d300..bd993fb48fe3de4fb7015e744e9b670722de3ae4 100644
+--- a/crates/gpui/src/text_system/line_layout.rs
++++ b/crates/gpui/src/text_system/line_layout.rs
+@@ -843,7 +843,7 @@ impl LineLayoutCache {
+         runs: &[FontRun],
+         wrap_width: Option<Pixels>,
+         max_lines: Option<usize>,
+-    ) -> Arc<WrappedLineLayout>
++    ) -> (SharedString, Arc<WrappedLineLayout>)
+     where
+         Text: AsRef<str>,
+         SharedString: From<Text>,
+@@ -859,8 +859,8 @@ impl LineLayoutCache {
+         } as &dyn AsCacheKeyRef;
+ 
+         let state = self.state.borrow();
+-        if let Some(layout) = state.current_frame.wrapped_lines.get(key) {
+-            return layout.clone();
++        if let Some((cached_key, layout)) = state.current_frame.wrapped_lines.get_key_value(key) {
++            return (cached_key.text.clone(), layout.clone());
+         }
+         drop(state);
+ 
+@@ -876,12 +876,13 @@ impl LineLayoutCache {
+                     .map(|(key, (_, layout))| (key, layout))
+             });
+         if let Some((key, layout)) = cached_entry {
++            let cached_text = key.text.clone();
+             state
+                 .current_frame
+                 .wrapped_lines
+                 .insert(key.clone(), layout.clone());
+             state.current_frame.used_wrapped_lines.push(key);
+-            layout
++            (cached_text, layout)
+         } else {
+             drop(state);
+             let text = SharedString::from(text);
+@@ -902,7 +903,7 @@ impl LineLayoutCache {
+                 wrap_width,
+             });
+             let key = Arc::new(CacheKey {
+-                text,
++                text: text.clone(),
+                 font_size,
+                 runs: SmallVec::from(runs),
+                 wrap_width,
+@@ -917,7 +918,7 @@ impl LineLayoutCache {
+                 .insert(key.clone(), layout.clone());
+             state.current_frame.used_wrapped_lines.push(key);
+ 
+-            layout
++            (text, layout)
+         }
+     }
+ 
+@@ -1454,11 +1455,11 @@ mod tests {
+         }];
+ 
+         let cold_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
+-        let cold = cold_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
++        let (_, cold) = cold_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+ 
+         let warm_cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
+         warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(-px(0.)), None);
+-        let warm = warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
++        let (_, warm) = warm_cache.layout_wrapped_line("ab", px(0.), &runs, Some(px(0.)), None);
+ 
+         assert_eq!(warm.wrap_boundaries, cold.wrap_boundaries);
+     }
+@@ -1472,10 +1473,10 @@ mod tests {
+         }];
+         let cache = LineLayoutCache::new(Arc::new(NoopTextSystem::new()), Arc::default());
+ 
+-        let unclamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None);
++        let (_, unclamped) = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), None);
+         assert!(unclamped.wrap_boundaries.len() > 1);
+ 
+-        let clamped = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
++        let (_, clamped) = cache.layout_wrapped_line(text, px(14.), &runs, Some(px(50.)), Some(1));
+         assert!(clamped.wrap_boundaries.is_empty());
+     }
+ }
+diff --git a/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs b/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs
+index 7c6adf9678ab6c1c8eff0bcb2e9d383f6a87cf51..20a5982a5ee20358081cc189d7f2fbc63d9c5069 100644
+--- a/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs
++++ b/crates/gpui_renderer_wgpu/src/cosmic_text_system.rs
+@@ -63,6 +63,7 @@ struct CosmicTextSystemState {
+     /// Contains all already loaded fonts, including all faces. Indexed by `FontId`.
+     loaded_fonts: Vec<LoadedFont>,
+     loaded_font_ids_by_key: FxHashMap<LoadedFontKey, FontId>,
++    loaded_font_ids_by_cosmic_id: FxHashMap<cosmic_text::fontdb::ID, FontId>,
+     /// Caches the `FontId`s associated with a specific family to avoid iterating the font database
+     /// for every font face in a family.
+     font_ids_by_family_cache: FxHashMap<FontKey, SmallVec<[FontId; 4]>>,
+@@ -70,6 +71,8 @@ struct CosmicTextSystemState {
+     missing_glyph_sink: Option<Arc<dyn MissingGlyphSink>>,
+ }
+ 
++const MAX_COVERAGE_CACHE: usize = 4096;
++
+ struct LoadedFont {
+     font: Arc<CosmicTextFont>,
+     features: CosmicFontFeatures,
+@@ -77,6 +80,20 @@ struct LoadedFont {
+     /// resolved at load time so `layout_line` shares one chain across faces.
+     /// `Arc` keeps clone cheap on the per-run hot path.
+     user_fallback_chain: Arc<[(FontId, SharedString)]>,
++    coverage: FxHashMap<char, bool>,
++}
++
++impl LoadedFont {
++    fn covers(&mut self, ch: char) -> bool {
++        if let Some(&covered) = self.coverage.get(&ch) {
++            return covered;
++        }
++        let covered = self.font.as_swash().charmap().map(ch) != 0;
++        if self.coverage.len() < MAX_COVERAGE_CACHE {
++            self.coverage.insert(ch, covered);
++        }
++        covered
++    }
+ }
+ 
+ struct FontMatchProperties {
+@@ -147,6 +164,7 @@ impl CosmicTextSystem {
+             pending_glyph_images: FxHashMap::default(),
+             loaded_fonts: Vec::new(),
+             loaded_font_ids_by_key: FxHashMap::default(),
++            loaded_font_ids_by_cosmic_id: FxHashMap::default(),
+             font_ids_by_family_cache: FxHashMap::default(),
+             system_font_fallback: system_font_fallback.to_string(),
+             missing_glyph_sink: None,
+@@ -166,6 +184,7 @@ impl CosmicTextSystem {
+             pending_glyph_images: FxHashMap::default(),
+             loaded_fonts: Vec::new(),
+             loaded_font_ids_by_key: FxHashMap::default(),
++            loaded_font_ids_by_cosmic_id: FxHashMap::default(),
+             font_ids_by_family_cache: FxHashMap::default(),
+             system_font_fallback: system_font_fallback.to_string(),
+             missing_glyph_sink: None,
+@@ -463,8 +482,12 @@ impl CosmicTextSystemState {
+                 features: cosmic_features.clone(),
+                 has_color_glyphs: has_color_glyphs(self.font_system.db(), database_id),
+                 user_fallback_chain: Arc::clone(&user_fallback_chain),
++                coverage: FxHashMap::default(),
+             });
+             self.loaded_font_ids_by_key.insert(key, font_id);
++            self.loaded_font_ids_by_cosmic_id
++                .entry(database_id)
++                .or_insert(font_id);
+         }
+ 
+         Ok(loaded_font_ids)
+@@ -591,12 +614,8 @@ impl CosmicTextSystemState {
+     /// current use of this field is for the *input* of `layout_line`, and so it's fine to use
+     /// `font_id_for_cosmic_id` when computing the *output* of `layout_line`.
+     fn font_id_for_cosmic_id(&mut self, id: cosmic_text::fontdb::ID) -> Result<FontId> {
+-        if let Some(ix) = self
+-            .loaded_fonts
+-            .iter()
+-            .position(|loaded_font| loaded_font.font.id() == id)
+-        {
+-            Ok(FontId(ix))
++        if let Some(&font_id) = self.loaded_font_ids_by_cosmic_id.get(&id) {
++            Ok(font_id)
+         } else {
+             let font = self
+                 .font_system
+@@ -608,7 +627,11 @@ impl CosmicTextSystemState {
+                 features: CosmicFontFeatures::new(),
+                 has_color_glyphs: has_color_glyphs(self.font_system.db(), id),
+                 user_fallback_chain: Arc::from(Vec::new()),
++                coverage: FxHashMap::default(),
+             });
++            self.loaded_font_ids_by_cosmic_id
++                .entry(id)
++                .or_insert(font_id);
+ 
+             Ok(font_id)
+         }
+@@ -736,20 +759,26 @@ impl CosmicTextSystemState {
+                 });
+                 spans
+             } else {
+-                let loaded_fonts = &self.loaded_fonts;
+-                let covers = |id: FontId, ch: char| charmap_covers(loaded_fonts, id, ch);
+-                let is_emoji_font = |id: FontId| {
+-                    loaded_fonts
+-                        .get(id.0)
+-                        .is_some_and(|loaded| loaded.has_color_glyphs)
+-                };
++                let emoji_font_ids: SmallVec<[FontId; 4]> = properties
++                    .fallback_chain
++                    .iter()
++                    .map(|(id, _)| *id)
++                    .filter(|id| {
++                        self.loaded_fonts
++                            .get(id.0)
++                            .is_some_and(|loaded| loaded.has_color_glyphs)
++                    })
++                    .collect();
++                let is_emoji_font = |id: FontId| emoji_font_ids.contains(&id);
++                let loaded_fonts = &mut self.loaded_fonts;
++                let mut covers = |id: FontId, ch: char| charmap_covers(loaded_fonts, id, ch);
+                 compute_run_spans(
+                     text,
+                     offs,
+                     run.len,
+                     run.font_id,
+                     &properties.fallback_chain,
+-                    &covers,
++                    &mut covers,
+                     &is_emoji_font,
+                 )
+             };
+@@ -1070,7 +1099,7 @@ fn compute_run_spans(
+     run_len: usize,
+     primary: FontId,
+     fallback_chain: &[(FontId, SharedString)],
+-    covers: &impl Fn(FontId, char) -> bool,
++    covers: &mut impl FnMut(FontId, char) -> bool,
+     is_emoji_font: &impl Fn(FontId) -> bool,
+ ) -> SmallVec<[RunSpan; 4]> {
+     let mut spans = SmallVec::new();
+@@ -1140,7 +1169,7 @@ fn emoji_slot(
+     grapheme: &str,
+     ch: char,
+     fallback_chain: &[(FontId, SharedString)],
+-    covers: &impl Fn(FontId, char) -> bool,
++    covers: &mut impl FnMut(FontId, char) -> bool,
+     is_emoji_font: &impl Fn(FontId) -> bool,
+ ) -> Option<usize> {
+     if !has_emoji_presentation(grapheme, ch) {
+@@ -1205,7 +1234,7 @@ fn pick_covering_slot(
+     current: Option<usize>,
+     primary: FontId,
+     fallback_chain: &[(FontId, SharedString)],
+-    covers: &impl Fn(FontId, char) -> bool,
++    covers: &mut impl FnMut(FontId, char) -> bool,
+ ) -> Option<usize> {
+     if (ch as u32) <= 0x7F {
+         return None;
+@@ -1213,9 +1242,11 @@ fn pick_covering_slot(
+     if covers(primary, ch) {
+         return None;
+     }
+-    let current_id = slot_font_id(current, primary, fallback_chain);
+-    if covers(current_id, ch) {
+-        return current;
++    if let Some(current_ix) = current {
++        let current_id = fallback_chain[current_ix].0;
++        if covers(current_id, ch) {
++            return Some(current_ix);
++        }
+     }
+ 
+     fallback_chain
+@@ -1223,10 +1254,10 @@ fn pick_covering_slot(
+         .position(|(fb_id, _)| covers(*fb_id, ch))
+ }
+ 
+-fn charmap_covers(loaded_fonts: &[LoadedFont], id: FontId, ch: char) -> bool {
++fn charmap_covers(loaded_fonts: &mut [LoadedFont], id: FontId, ch: char) -> bool {
+     loaded_fonts
+-        .get(id.0)
+-        .is_some_and(|loaded| loaded.font.as_swash().charmap().map(ch) != 0)
++        .get_mut(id.0)
++        .is_some_and(|loaded| loaded.covers(ch))
+ }
+ 
+ fn cosmic_font_features(features: &FontFeatures) -> Result<CosmicFontFeatures> {
+@@ -1888,9 +1919,9 @@ mod tests {
+     fn primary_wins_over_current_fallback_when_primary_covers() {
+         let primary = fid(0);
+         let fb = chain(&[1, 2]);
+-        let covers = |id: FontId, _: char| id == fid(0) || id == fid(1);
++        let mut covers = |id: FontId, _: char| id == fid(0) || id == fid(1);
+         assert_eq!(
+-            pick_covering_slot('a', Some(0), primary, &fb, &covers),
++            pick_covering_slot('a', Some(0), primary, &fb, &mut covers),
+             None
+         );
+     }
+@@ -1899,8 +1930,8 @@ mod tests {
+     fn primary_preferred_over_fallback_when_both_cover() {
+         let primary = fid(0);
+         let fb = chain(&[1]);
+-        let covers = |_: FontId, _: char| true;
+-        assert_eq!(pick_covering_slot('a', None, primary, &fb, &covers), None);
++        let mut covers = |_: FontId, _: char| true;
++        assert_eq!(pick_covering_slot('a', None, primary, &fb, &mut covers), None);
+     }
+ 
+     #[test]
+@@ -1908,9 +1939,9 @@ mod tests {
+         let primary = fid(0);
+         let fb = chain(&[1, 2, 3]);
+         // only fallback 2 at index 1 covers.
+-        let covers = |id: FontId, _: char| id == fid(2);
++        let mut covers = |id: FontId, _: char| id == fid(2);
+         assert_eq!(
+-            pick_covering_slot('字', None, primary, &fb, &covers),
++            pick_covering_slot('字', None, primary, &fb, &mut covers),
+             Some(1)
+         );
+     }
+@@ -1919,11 +1950,11 @@ mod tests {
+     fn no_coverage_returns_primary() {
+         let primary = fid(0);
+         let fb = chain(&[1, 2]);
+-        let covers = |_: FontId, _: char| false;
++        let mut covers = |_: FontId, _: char| false;
+         // nothing covers. return `None` so the `cosmic-text` built in script
+         // fallback can take over during shaping.
+         assert_eq!(
+-            pick_covering_slot('\u{1F600}', Some(1), primary, &fb, &covers),
++            pick_covering_slot('\u{1F600}', Some(1), primary, &fb, &mut covers),
+             None
+         );
+     }
+@@ -1932,18 +1963,18 @@ mod tests {
+     fn empty_chain_always_returns_primary() {
+         let primary = fid(0);
+         let fb: SmallVec<[(FontId, SharedString); 4]> = SmallVec::new();
+-        let covers = |_: FontId, _: char| false;
+-        assert_eq!(pick_covering_slot('a', None, primary, &fb, &covers), None);
++        let mut covers = |_: FontId, _: char| false;
++        assert_eq!(pick_covering_slot('a', None, primary, &fb, &mut covers), None);
+     }
+ 
+     #[test]
+     fn emoji_presentation_prefers_the_emoji_font_over_the_primary() {
+         let primary = fid(0);
+         let fb = chain(&[1, 2]);
+-        let covers = |_: FontId, _: char| true;
++        let mut covers = |_: FontId, _: char| true;
+         let is_emoji_font = |id: FontId| id == fid(2);
+         let text = "a\u{274C}b\u{2764}\u{FE0F}c\u{2764}1\u{FE0F}\u{20E3}\u{2B50}\u{FE0E}";
+-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &is_emoji_font);
++        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &mut covers, &is_emoji_font);
+         let slots: Vec<_> = spans
+             .iter()
+             .map(|span| (&text[span.start..span.end], span.slot))
+@@ -1966,9 +1997,9 @@ mod tests {
+     fn emoji_presentation_without_an_emoji_font_keeps_the_primary() {
+         let primary = fid(0);
+         let fb = chain(&[1]);
+-        let covers = |_: FontId, _: char| true;
++        let mut covers = |_: FontId, _: char| true;
+         let text = "\u{2705}";
+-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
++        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &mut covers, &|_| false);
+         assert_eq!(spans.len(), 1);
+         assert_eq!(spans[0].slot, None);
+     }
+@@ -1986,9 +2017,9 @@ mod tests {
+     fn run_spans_with_no_chain_emit_one_primary_span() {
+         let primary = fid(0);
+         let fb: SmallVec<[(FontId, SharedString); 4]> = SmallVec::new();
+-        let covers = |_: FontId, _: char| false;
++        let mut covers = |_: FontId, _: char| false;
+         let text = "hello";
+-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
++        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &mut covers, &|_| false);
+         assert_eq!(spans.as_slice(), &[span(0, text.len(), None, primary)]);
+     }
+ 
+@@ -1997,7 +2028,7 @@ mod tests {
+         let primary = fid(0);
+         let fb = chain(&[1]);
+         // primary covers ascii. fallback covers cjk.
+-        let covers = |id: FontId, ch: char| {
++        let mut covers = |id: FontId, ch: char| {
+             if id == primary {
+                 ch.is_ascii()
+             } else {
+@@ -2005,7 +2036,7 @@ mod tests {
+             }
+         };
+         let text = "a字b";
+-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
++        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &mut covers, &|_| false);
+         // '字' is 3 bytes so split is at 1 then 4.
+         assert_eq!(
+             spans.as_slice(),
+@@ -2021,7 +2052,7 @@ mod tests {
+     fn run_spans_respect_run_offset() {
+         let primary = fid(0);
+         let fb = chain(&[1]);
+-        let covers = |id: FontId, ch: char| {
++        let mut covers = |id: FontId, ch: char| {
+             if id == primary {
+                 ch.is_ascii()
+             } else {
+@@ -2032,7 +2063,7 @@ mod tests {
+         let text = "xx字y";
+         let run_offset = 2;
+         let run_len = text.len() - run_offset;
+-        let spans = compute_run_spans(text, run_offset, run_len, primary, &fb, &covers, &|_| false);
++        let spans = compute_run_spans(text, run_offset, run_len, primary, &fb, &mut covers, &|_| false);
+         assert_eq!(
+             spans.as_slice(),
+             &[span(2, 5, Some(0), fid(1)), span(5, 6, None, primary)]
+@@ -2046,7 +2077,7 @@ mod tests {
+         // primary covers ascii only. fallback covers the base char.
+         // combining mark must stay in the fallback span even when fallback
+         // does not advertise coverage of it.
+-        let covers = |id: FontId, ch: char| {
++        let mut covers = |id: FontId, ch: char| {
+             if id == primary {
+                 ch.is_ascii()
+             } else {
+@@ -2055,7 +2086,7 @@ mod tests {
+         };
+         // \u{0905} devanagari short a + \u{0902} candrabindu mark.
+         let text = "\u{0905}\u{0902}";
+-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
++        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &mut covers, &|_| false);
+         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
+     }
+ 
+@@ -2064,10 +2095,10 @@ mod tests {
+         let primary = fid(0);
+         let fb = chain(&[1]);
+         // only fallback covers the emoji codepoints. zwj must not split.
+-        let covers = |id: FontId, ch: char| id == fid(1) && ch != '\u{200D}';
++        let mut covers = |id: FontId, ch: char| id == fid(1) && ch != '\u{200D}';
+         // family zwj sequence woman zwj girl.
+         let text = "\u{1F469}\u{200D}\u{1F467}";
+-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
++        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &mut covers, &|_| false);
+         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
+     }
+ 
+@@ -2075,7 +2106,7 @@ mod tests {
+     fn run_spans_collapse_adjacent_same_slot() {
+         let primary = fid(0);
+         let fb = chain(&[1]);
+-        let covers = |id: FontId, ch: char| {
++        let mut covers = |id: FontId, ch: char| {
+             if id == primary {
+                 ch.is_ascii()
+             } else {
+@@ -2083,7 +2114,7 @@ mod tests {
+             }
+         };
+         let text = "字字字";
+-        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &covers, &|_| false);
++        let spans = compute_run_spans(text, 0, text.len(), primary, &fb, &mut covers, &|_| false);
+         assert_eq!(spans.as_slice(), &[span(0, text.len(), Some(0), fid(1))]);
+     }
+ 
+@@ -2091,8 +2122,8 @@ mod tests {
+     fn run_spans_empty_run_returns_no_spans() {
+         let primary = fid(0);
+         let fb = chain(&[1]);
+-        let covers = |_: FontId, _: char| true;
+-        let spans = compute_run_spans("anything", 3, 0, primary, &fb, &covers, &|_| false);
++        let mut covers = |_: FontId, _: char| true;
++        let spans = compute_run_spans("anything", 3, 0, primary, &fb, &mut covers, &|_| false);
+         assert!(spans.is_empty());
+     }
+ }

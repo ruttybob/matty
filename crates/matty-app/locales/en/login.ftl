@@ -4,6 +4,15 @@ login-ldap-username = AD/LDAP username
 login-email-or-username = Email or username
 login-mfa-wrong = That code is not right. Enter the current code from your authenticator app.
 login-mfa-needed = This account needs a multi-factor code. Sign in again.
+login-wrong-password = Wrong email, username or password.
+login-wrong-password-ldap = Wrong AD/LDAP username or password.
+login-token-refused = The server didn't accept that token. Check that you copied all of it and that it is still active.
+login-browser-refused = The server didn't accept the browser sign-in. Try again.
+login-server-trouble = { $server } is having trouble right now. Try again in a minute.
+login-refused = { $server } didn't accept the sign-in. Check the address and try again.
+login-unreachable = Can't reach { $server }. Check your connection and try again.
+# In a browser: { $origin } is the address of the page Matty runs on.
+login-unreachable-web = Can't reach { $server } from this page. Check the address and your connection. If both are fine, the server's admin has to allow { $origin }.
 login-address-empty = Enter your server's address, like chat.example.com.
 login-address-invalid = That does not look like a server address.
 login-address-scheme = The address has to start with https://.
@@ -13,8 +22,20 @@ login-token-missing = Paste a personal access token.
 login-add-title = Add a Mattermost server
 login-connect-title = Connect to Mattermost
 login-address-hint = Enter your server address or paste a Mattermost channel or message link.
+# The session on { $server } ended; the card goes straight to its sign-in.
+login-signed-out = You were signed out of { $server }. Sign in to continue.
 login-address = Server address
 login-continue = Continue
+# A shared secret some companies ask for in front of their server, before anyone signs in.
+login-secret = Authentication secret
+login-secret-hint = Your server's administrator gives it out.
+login-secret-show = Use an authentication secret
+login-secret-needed = This server needs an authentication secret.
+login-secret-refused = The server didn't accept this authentication secret. Check it with your server's administrator.
+# In a browser, which can't send the secret.
+login-secret-web = This server needs an authentication secret, which a browser can't send. Use the Matty desktop app instead.
+login-no-server = No server yet?
+login-try-demo = Try the demo
 login-connect-to = Connect to { $server }
 login-recent = RECENT SERVERS
 login-change-server = Change server
@@ -24,6 +45,8 @@ login-forgot-password = Forgot your password?
 login-no-account = Don't have an account?
 login-sign-up = Create an account
 login-password = Password
+login-password-show = Show password
+login-password-hide = Hide password
 login-sign-in = Sign in
 login-continue-with = Continue with { $provider }
 login-token-show = Use a personal access token

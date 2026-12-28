@@ -12,14 +12,12 @@ use std::{
     time::Duration,
 };
 
-use serde_json::Value;
 use tokio::sync::mpsc;
 
 use super::{
     DisconnectReason, RawEvent, Resume, SeqTracker, SeqVerdict, WsConfig, WsConnection, WsMessage,
-    WsReply,
 };
-use crate::{ApiError, Client};
+use crate::{ApiError, Client, rt::Instant};
 
 /// Exponential backoff with full jitter: before reconnect attempt `n`
 /// (from 1), wait a random time in `[0, min(cap, base × factor^(n-1))]`.
@@ -109,7 +107,30 @@ pub struct ClientDialer {
 impl Dialer for ClientDialer {
     fn dial(&self, resume: Option<Resume>) -> crate::rt::BoxFuture<'static, Dialed> {
         let (client, config) = (self.client.clone(), self.config);
-        Box::pin(async move { WsConnection::resume(&client, config, resume.as_ref()).await })
+        Box::pin(async move {
+            match WsConnection::resume(&client, config, resume.as_ref()).await {
+                Err(error) if in_doubt(&error) => Err(match client.me().await {
+                    Err(refused @ ApiError::Server { status: 401, .. })
+                        if refused.id().is_some() =>
+                    {
+                        refused
+                    }
+                    _ => ApiError::Network(error.to_string()),
+                }),
+                dialed => dialed,
+            }
+        })
+    }
+}
+
+/// Whether a failed dial may mean the session is over. A proxy or a server
+/// that restarts fails the same way, so only Mattermost's own answer to
+/// `users/me` settles it.
+fn in_doubt(error: &ApiError) -> bool {
+    match error {
+        ApiError::Server { status: 401, .. } => true,
+        ApiError::Network(why) => why.starts_with(super::CLOSED_EARLY),
+        _ => false,
     }
 }
 
@@ -133,6 +154,9 @@ pub enum ConnectionState {
         /// Why the last connection or attempt ended.
         reason: String,
     },
+    /// As `Reconnecting`, because a proxy in front of the server refused the
+    /// authentication secret ([`Client::with_preauth_secret`]) or got none.
+    PreauthRequired,
     /// The server refused the session token; nothing more will be tried.
     Unauthorized,
     /// [`WsClient::stop`] was called or the client was dropped.
@@ -164,8 +188,14 @@ pub enum WsSignal {
     ResyncRequired,
 }
 
+/// The wait before a redial that [`WsClient::wanted`] asked for, from when
+/// the last dial failed. However busy the user is, a down server gets no
+/// more dials on top of the backoff's than one each time this passes.
+const WANTED_AFTER: Duration = Duration::from_secs(2);
+
 enum Control {
     ReconnectNow,
+    Wanted,
     Stop,
 }
 
@@ -219,6 +249,14 @@ impl WsClient {
         let _ = self.control.send(Control::ReconnectNow);
     }
 
+    /// The user does something that needs the server: while disconnected,
+    /// the next dial comes within 2 seconds of the last instead of after the
+    /// rest of the backoff. A connection that is up stays as it is, and so
+    /// does the backoff if that dial fails.
+    pub fn wanted(&self) {
+        let _ = self.control.send(Control::Wanted);
+    }
+
     /// The current connection, to send on from another task; `None` while
     /// reconnecting.
     pub fn connection(&self) -> Option<Arc<WsConnection>> {
@@ -226,17 +264,6 @@ impl WsClient {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()
-    }
-
-    /// Sends a request on the current connection.
-    pub async fn send(&self, action: &str, data: Value) -> Result<WsReply, ApiError> {
-        let connection = self
-            .current
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .clone()
-            .ok_or_else(|| ApiError::Network("the WebSocket is not connected".into()))?;
-        connection.send(action, data).await
     }
 
     /// Stops reconnecting and closes the connection; the last signal is
@@ -270,23 +297,21 @@ enum Ended {
 /// How often the client checks whether the computer slept. On macOS the
 /// sync engine hears AppKit's wake notification and asks for a redial at
 /// once, so this is only a slow fallback there and the client wakes the
-/// CPU no more often than its 30 s ping does (#795).
-#[cfg(target_os = "macos")]
+/// CPU no more often than its 30 s ping does (#795). The phone app says
+/// itself when it is on screen again.
+#[cfg(any(target_os = "macos", target_os = "ios", target_os = "android"))]
 const WAKE_CHECK: Duration = Duration::from_secs(60);
 /// How often the client checks whether the computer slept: elsewhere this
 /// check is how a wake is noticed at all.
-#[cfg(not(target_os = "macos"))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "android")))]
 const WAKE_CHECK: Duration = Duration::from_secs(5);
 
 /// Wall-clock time beyond the monotonic clock's that counts as a sleep.
 pub(crate) const SLEPT_AFTER: Duration = Duration::from_secs(10);
 
-fn wake_checks() -> crate::rt::Interval {
-    crate::rt::interval(WAKE_CHECK)
-}
-
-/// Notices a sleep: the monotonic clock stops while the computer sleeps
-/// and the wall clock does not, on macOS, Linux and Windows alike.
+/// Notices a sleep: on macOS and Linux the monotonic clock stops while the
+/// computer sleeps and the wall clock does not. On Windows both go on, so
+/// there a sleep is a check that comes long after its [`WAKE_CHECK`].
 struct SleepWatch {
     wall: crate::rt::SystemTime,
     mono: crate::rt::Instant,
@@ -306,14 +331,19 @@ impl SleepWatch {
         let wall = now.wall.duration_since(self.wall).unwrap_or_default();
         let mono = now.mono - self.mono;
         *self = now;
-        slept(wall, mono)
+        let awake = if cfg!(windows) {
+            mono.min(WAKE_CHECK)
+        } else {
+            mono
+        };
+        slept(wall, awake)
     }
 }
 
-/// Whether `wall` time passing while the monotonic clock saw only `mono`
-/// means the computer slept.
-pub(crate) fn slept(wall: Duration, mono: Duration) -> bool {
-    wall.saturating_sub(mono) >= SLEPT_AFTER
+/// Whether `wall` time passing while the computer was `awake` for only
+/// that long means it slept.
+pub(crate) fn slept(wall: Duration, awake: Duration) -> bool {
+    wall.saturating_sub(awake) >= SLEPT_AFTER
 }
 
 impl Supervisor {
@@ -331,8 +361,11 @@ impl Supervisor {
     async fn run(mut self) {
         let mut resume: Option<Resume> = None;
         let mut attempt: u32 = 0;
+        // When the wait would have ended that a wanted dial cut short.
+        let mut due: Option<Instant> = None;
         self.emit(WsSignal::State(ConnectionState::Connecting));
         loop {
+            let mut wanted = false;
             let dialed = {
                 let dial = self.dialer.dial(resume.clone());
                 tokio::pin!(dial);
@@ -343,6 +376,8 @@ impl Supervisor {
                             // Already dialing: a burst of requests, as from a
                             // flapping network, adds nothing (#165).
                             Some(Control::ReconnectNow) => {}
+                            // This dial may be stuck on the network that went.
+                            Some(Control::Wanted) => wanted = true,
                             Some(Control::Stop) | None => break None,
                         },
                     }
@@ -351,9 +386,12 @@ impl Supervisor {
             let Some(dialed) = dialed else {
                 break;
             };
+            let refused = matches!(dialed, Err(ApiError::PreauthRequired));
             let reason = match dialed {
                 Ok((connection, events)) => {
                     attempt = 0;
+                    due = None;
+                    wanted = false;
                     match self.serve(connection, events, &mut resume).await {
                         Ended::Stop => break,
                         Ended::ReconnectNow(reason) => {
@@ -375,23 +413,35 @@ impl Supervisor {
                 }
                 Err(error) => error.to_string(),
             };
-            attempt = attempt.saturating_add(1);
-            self.emit(WsSignal::State(ConnectionState::Reconnecting {
-                attempt,
-                reason,
+            // After a wanted dial the backoff goes on where it was.
+            let now = Instant::now();
+            let until = due.take().filter(|until| *until > now).unwrap_or_else(|| {
+                attempt = attempt.saturating_add(1);
+                now + self.backoff.delay(attempt, self.jitter.unit())
+            });
+            self.emit(WsSignal::State(if refused {
+                ConnectionState::PreauthRequired
+            } else {
+                ConnectionState::Reconnecting { attempt, reason }
             }));
-            let wait = crate::rt::sleep(self.backoff.delay(attempt, self.jitter.unit()));
-            tokio::pin!(wait);
+            let wait = crate::rt::sleep_until(until);
+            let soon = crate::rt::sleep(WANTED_AFTER);
+            tokio::pin!(wait, soon);
             let mut sleep_watch = SleepWatch::new();
-            let mut checks = wake_checks();
+            let mut checks = crate::rt::interval(WAKE_CHECK);
             let stop = loop {
                 tokio::select! {
                     () = &mut wait => break false,
+                    () = &mut soon, if wanted => {
+                        due = Some(until);
+                        break self.drain_requests();
+                    }
                     _ = checks.tick() => if sleep_watch.woke() {
                         break false;
                     },
                     control = self.control.recv() => match control {
                         Some(Control::ReconnectNow) => break self.drain_requests(),
+                        Some(Control::Wanted) => wanted = true,
                         Some(Control::Stop) | None => break true,
                     },
                 }
@@ -409,7 +459,7 @@ impl Supervisor {
     fn drain_requests(&mut self) -> bool {
         loop {
             match self.control.try_recv() {
-                Ok(Control::ReconnectNow) => {}
+                Ok(Control::ReconnectNow | Control::Wanted) => {}
                 Ok(Control::Stop) | Err(mpsc::error::TryRecvError::Disconnected) => return true,
                 Err(mpsc::error::TryRecvError::Empty) => return false,
             }
@@ -444,7 +494,7 @@ impl Supervisor {
         }));
 
         let mut sleep_watch = SleepWatch::new();
-        let mut checks = wake_checks();
+        let mut checks = crate::rt::interval(WAKE_CHECK);
         let ended = loop {
             tokio::select! {
                 // After a sleep the socket is likely dead though no ping has
@@ -478,6 +528,7 @@ impl Supervisor {
                 },
                 control = self.control.recv() => match control {
                     Some(Control::ReconnectNow) => break Ended::ReconnectNow("reconnect requested"),
+                    Some(Control::Wanted) => {}
                     Some(Control::Stop) | None => break Ended::Stop,
                 },
             }

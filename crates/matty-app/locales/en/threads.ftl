@@ -1,6 +1,7 @@
 ## Threads view (threads.rs)
 
 threads-title = Threads
+threads-resize = Resize thread list
 threads-filter = Show
 threads-filter-all = All
 threads-unread-count = { $count ->
@@ -41,6 +42,8 @@ threads-unfollow-quiet = Unfollow them
 threads-unfollowed-undo = Undo
 threads-more-failed = Couldn't load more threads.
 threads-retry = Retry
+threads-loading = Loading threads
+threads-loading-text = Loading threads…
 threads-loading-more = Loading more threads
 threads-loading-more-text = Loading more threads…
 threads-in-channel = in { $channel }
@@ -74,6 +77,9 @@ threads-catch-up-hint = { $count ->
    *[other] You have { $count } threads with unread replies.
 }
 threads-show-unread = Show unread threads
+threads-open-first-unread = Open first unread
+# Before the newest reply's first line on an unread thread's row.
+threads-latest-by = { $name }:
 threads-end = That's the end of the list
 threads-search = Search messages
 threads-search-title = Looking for another conversation?

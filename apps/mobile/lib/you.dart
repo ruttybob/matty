@@ -1,0 +1,640 @@
+import 'dart:async';
+
+import 'package:lucide_icons_flutter/lucide_icons.dart';
+import 'package:material_ui/material_ui.dart';
+
+import 'about.dart';
+import 'core.dart';
+import 'dates.dart';
+import 'details.dart';
+import 'display.dart';
+import 'emoji.dart';
+import 'files.dart';
+import 'form.dart';
+import 'my_notify.dart';
+import 'own_emoji.dart';
+import 'parts.dart';
+import 'servers.dart';
+import 'sign_in.dart';
+import 'security.dart';
+import 'src/rust/api/details.dart' show loadOwnDetails, setOwnDetails;
+import 'src/rust/api/rows.dart';
+import 'src/rust/api/you.dart' as rust;
+
+/// The signed-in user, how others see them, and the app's settings.
+class const YouTab({super.key}) extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    final core = Core.of(context);
+    final text = TextTheme.of(context);
+    void open(Widget screen) =>
+        Navigator.push(context, MaterialPageRoute<void>(builder: (_) => screen));
+    return Screen(
+      appBar: AppBar(title: Text('You', style: text.headlineMedium)),
+      body: switch (core.me) {
+        null => null,
+        final me => ListView(
+          padding: const .only(bottom: 16),
+          children: [
+            Padding(
+              padding: const .fromLTRB(16, 8, 16, 16),
+              child: MergeSemantics(
+                child: Row(
+                  spacing: 14,
+                  children: [
+                    PresenceAvatar(userId: me.id, name: me.name, presence: me.presence, size: 56),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: .start,
+                        children: [
+                          Text(me.name, style: text.titleLarge),
+                          Text(
+                            '@${me.username}',
+                            style: text.bodyMedium!.copyWith(
+                              color: ColorScheme.of(context).onSurfaceVariant,
+                            ),
+                          ),
+                        ],
+                      ),
+                    ),
+                  ],
+                ),
+              ),
+            ),
+            const Divider(),
+            if (me.hasStatuses) _StatusRow(me.status, onTap: () => open(StatusScreen(me.status))),
+            SettingRow(
+              LucideIcons.circleDot,
+              'Availability',
+              value: presenceWord(me.presence),
+              onTap: () => _pickPresence(context, me.presence),
+            ),
+            const Divider(),
+            SettingRow(
+              LucideIcons.userRoundPen,
+              'Edit profile',
+              onTap: () => open(ProfileScreen(me)),
+            ),
+            // The demo has no server to keep these.
+            if (core.accounts.current != null) ...[
+              SettingRow(
+                LucideIcons.bell,
+                'Notifications',
+                onTap: () => open(const MyNotifyScreen()),
+              ),
+              SettingRow(
+                LucideIcons.slidersHorizontal,
+                'Display',
+                onTap: () => open(const DisplayScreen()),
+              ),
+              if (me.hasOwnEmoji)
+                SettingRow(
+                  LucideIcons.smile,
+                  'Custom emoji',
+                  onTap: () => open(const OwnEmojiScreen()),
+                ),
+              SettingRow(
+                LucideIcons.shieldCheck,
+                'Security',
+                onTap: () => open(const SecurityScreen()),
+              ),
+            ],
+            ValueListenableBuilder(
+              valueListenable: core.appearance,
+              builder: (context, appearance, _) => SettingRow(
+                LucideIcons.sunMoon,
+                'Appearance',
+                value: _appearances.firstWhere((choice) => choice.$1 == appearance).$2,
+                onTap: () => _pickAppearance(context, appearance),
+              ),
+            ),
+            const Divider(),
+            SettingRow(
+              LucideIcons.server,
+              'Server',
+              // The demo has no real server, nor others to switch to.
+              value: core.accounts.current == null ? 'Demo' : me.server,
+              onTap: core.accounts.current == null ? null : () => open(const ServersScreen()),
+            ),
+            SettingRow(LucideIcons.info, 'About Matty', onTap: () => open(const AboutScreen())),
+            const SignOutRow(),
+          ],
+        ),
+      },
+    );
+  }
+}
+
+const _appearances = [
+  (ThemeMode.system, 'Same as phone'),
+  (ThemeMode.light, 'Light'),
+  (ThemeMode.dark, 'Dark'),
+];
+
+Future<void> _pickAppearance(BuildContext context, ThemeMode now) async {
+  final core = Core.read(context);
+  final mode = await pickOne(context, title: 'Appearance', choices: _appearances, chosen: now);
+  if (mode != null) core.setAppearance(mode);
+}
+
+Future<void> _pickPresence(BuildContext context, Presence? now) async {
+  final presence = await pickOne(
+    context,
+    title: 'Availability',
+    choices: [for (final presence in Presence.values) (presence, presenceWord(presence)!)],
+    chosen: now,
+  );
+  if (presence == null || !context.mounted) return;
+  if (presence != .busy) return rust.setPresence(presence: presence);
+  final today = DateTime.now();
+  Duration? after(int minutes) => Duration(minutes: minutes);
+  final length = await pickOne(
+    context,
+    title: 'Do not disturb',
+    choices: [
+      (Duration.zero, 'Until I turn it off'),
+      (after(30), 'For 30 minutes'),
+      (after(60), 'For 1 hour'),
+      (after(120), 'For 2 hours'),
+      (DateTime(today.year, today.month, today.day + 1, 9).difference(today), 'Until tomorrow'),
+    ],
+  );
+  if (length == null) return;
+  await rust.setPresence(
+    presence: presence,
+    busyUntil: length == .zero ? null : DateTime.now().add(length).millisecondsSinceEpoch,
+  );
+}
+
+/// A status, unless it has ended since the server said it.
+StatusLine? _notEnded(StatusLine? status) => switch (status) {
+  StatusLine(:final until) when until > 0 && until < DateTime.now().millisecondsSinceEpoch => null,
+  final status => status,
+};
+
+/// Waits until [done], or until the server refuses what was sent to it, and
+/// says so when it does not answer. False when it did not happen.
+Future<bool> _answered(MattyCore core, bool Function() done, Duration patience) async {
+  final workspace = core.workspace;
+  var failed = false;
+  final failures = core.failures.stream.listen((_) {
+    failed = true;
+    core.look();
+  });
+  await core.until(() => failed || done(), patience);
+  unawaited(failures.cancel());
+  if (done()) return true;
+  if (!failed && core.workspace == workspace) {
+    core.failures.add('The server did not answer. Try again.');
+  }
+  return false;
+}
+
+/// The custom status, or what sets one.
+class const _StatusRow(final StatusLine? status, {required final VoidCallback onTap})
+    extends StatelessWidget {
+  @override
+  Widget build(BuildContext context) {
+    final status = _notEnded(this.status);
+    if (status == null) return SettingRow(LucideIcons.smilePlus, 'Set a status', onTap: onTap);
+    final text = TextTheme.of(context);
+    final quiet = ColorScheme.of(context).onSurfaceVariant;
+    return Semantics(
+      container: true,
+      button: true,
+      child: InkWell(
+        onTap: onTap,
+        child: Container(
+          constraints: const BoxConstraints(minHeight: 52),
+          padding: const .only(left: 16, right: 3),
+          child: Row(
+            spacing: 12,
+            children: [
+              EmojiGlyph(name: status.name, emoji: status.emoji, size: 18),
+              Expanded(
+                child: Padding(
+                  padding: const .symmetric(vertical: 8),
+                  child: Column(
+                    crossAxisAlignment: .start,
+                    children: [
+                      Text(status.text.isEmpty ? 'Status' : status.text, style: text.bodyLarge),
+                      if (status.until > 0)
+                        Text(
+                          'Until ${Moment(status.until).end(context)}',
+                          style: text.bodySmall!.copyWith(color: quiet),
+                        ),
+                    ],
+                  ),
+                ),
+              ),
+              IconButton(
+                tooltip: 'Clear status',
+                onPressed: rust.clearStatus,
+                icon: Icon(LucideIcons.x, size: 18, color: quiet),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+}
+
+const _clears = [
+  (ClearAfter.never, 'Don’t clear'),
+  (ClearAfter.halfHour, '30 minutes'),
+  (ClearAfter.hour, '1 hour'),
+  (ClearAfter.fourHours, '4 hours'),
+  (ClearAfter.today, 'Today'),
+  (ClearAfter.week, 'This week'),
+];
+
+/// When a status set now clears.
+DateTime? _end(ClearAfter clear) {
+  final now = DateTime.now();
+  DateTime endOf(int day) => .new(now.year, now.month, day, 23, 59, 59);
+  return switch (clear) {
+    .never => null,
+    .halfHour => now.add(const Duration(minutes: 30)),
+    .hour => now.add(const Duration(hours: 1)),
+    .fourHours => now.add(const Duration(hours: 4)),
+    .today => endOf(now.day),
+    .week => endOf(now.day + DateTime.sunday - now.weekday),
+    // Only the status itself knows.
+    .moment => null,
+  };
+}
+
+/// The same ones Mattermost's own apps offer.
+const _suggestions = [
+  ('calendar', '📆', 'In a meeting', ClearAfter.hour),
+  ('hamburger', '🍔', 'Out for lunch', ClearAfter.halfHour),
+  ('sneezing_face', '🤧', 'Out sick', ClearAfter.today),
+  ('house', '🏠', 'Working from home', ClearAfter.today),
+  ('palm_tree', '🌴', 'On a vacation', ClearAfter.week),
+];
+
+/// Sets the user's custom status.
+class const StatusScreen(final StatusLine? now, {super.key}) extends StatefulWidget {
+  @override
+  State<StatusScreen> createState() => _StatusScreenState();
+}
+
+class _StatusScreenState extends State<StatusScreen> with ForAccount {
+  late final StatusLine? _now = _notEnded(widget.now);
+  late final _text = TextEditingController(text: _now?.text);
+
+  /// The emoji's name and character.
+  late (String, String) _emoji = switch (_now) {
+    StatusLine(:final name, :final emoji) => (name, emoji),
+    null => ('speech_balloon', '💬'),
+  };
+
+  /// The status already set ends when it did, until the user says otherwise.
+  late ClearAfter _clear = switch (_now) {
+    null => .today,
+    StatusLine(until: 0) => .never,
+    _ => .moment,
+  };
+  bool _saving = false;
+
+  @override
+  void dispose() {
+    _text.dispose();
+    super.dispose();
+  }
+
+  Future<void> _pickEmoji() async {
+    final choice = await pickEmoji(context);
+    if (choice != null && mounted) {
+      setState(() => _emoji = (choice.name, choice.emoji));
+    }
+  }
+
+  /// The usual times, after the one the status already has.
+  List<(ClearAfter, String)> get _choices => [
+    if (_now case StatusLine(:final until) when until > 0)
+      (.moment, 'Until ${Moment(until).end(context)}'),
+    ..._clears,
+  ];
+
+  Future<void> _pickClear() async {
+    final clear = await pickOne(context, title: 'Clear after', choices: _choices, chosen: _clear);
+    if (clear != null && mounted) setState(() => _clear = clear);
+  }
+
+  Future<void> _save() async {
+    final core = Core.read(context);
+    // What was wrong the last time.
+    ScaffoldMessenger.of(context).removeCurrentSnackBar();
+    final (name, emoji) = _emoji;
+    final until = _clear == .moment ? _now!.until : _end(_clear)?.millisecondsSinceEpoch;
+    final before = core.me?.status;
+    final wanted = StatusLine(name: name, emoji: emoji, text: _text.text.trim(), until: until ?? 0);
+    if (wanted != before) {
+      if (!mayGo('Set it again.')) return;
+      setState(() => _saving = true);
+      rust.setStatus(account: account, emoji: name, text: wanted.text, clear: _clear, until: until);
+      final saved = await _answered(
+        core,
+        () => core.me?.status != before,
+        const Duration(seconds: 30),
+      );
+      if (!mounted) return;
+      if (!saved) return setState(() => _saving = false);
+    }
+    Navigator.pop(context);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final text = TextTheme.of(context);
+    return Screen(
+      appBar: AppBar(
+        titleSpacing: 0,
+        title: const Text('Set a status'),
+        bottom: const BarLine(),
+        actions: [
+          ValueListenableBuilder(
+            valueListenable: _text,
+            builder: (context, value, _) =>
+                BarButton('Save', onPressed: _saving || value.text.trim().isEmpty ? null : _save),
+          ),
+        ],
+      ),
+      body: ListView(
+        keyboardDismissBehavior: .onDrag,
+        padding: const .symmetric(vertical: 12),
+        children: [
+          Padding(
+            padding: const .symmetric(horizontal: 16),
+            child: Row(
+              spacing: 8,
+              children: [
+                IconButton.filled(
+                  tooltip: 'Choose an emoji',
+                  style: IconButton.styleFrom(
+                    backgroundColor: ColorScheme.of(context).surfaceContainer,
+                    fixedSize: const .square(44),
+                    shape: const RoundedSuperellipseBorder(borderRadius: .all(.circular(10))),
+                  ),
+                  onPressed: _pickEmoji,
+                  icon: EmojiGlyph(name: _emoji.$1, emoji: _emoji.$2, size: 24),
+                ),
+                Expanded(
+                  child: TextField(
+                    controller: _text,
+                    maxLength: 100,
+                    textCapitalization: .sentences,
+                    textInputAction: .done,
+                    decoration: const InputDecoration(
+                      hintText: 'What’s your status?',
+                      counterText: '',
+                      contentPadding: .symmetric(horizontal: 12, vertical: 11),
+                      border: OutlineInputBorder(
+                        borderRadius: .all(.circular(10)),
+                        borderSide: .none,
+                      ),
+                    ),
+                  ),
+                ),
+              ],
+            ),
+          ),
+          const SizedBox(height: 8),
+          SettingRow(
+            LucideIcons.clock,
+            'Clear after',
+            value: _choices.firstWhere((choice) => choice.$1 == _clear).$2,
+            onTap: _pickClear,
+          ),
+          const Divider(),
+          Padding(
+            padding: const .fromLTRB(16, 16, 16, 4),
+            child: Semantics(
+              header: true,
+              child: Text(
+                'Suggestions',
+                style: text.labelLarge!.copyWith(color: ColorScheme.of(context).onSurfaceVariant),
+              ),
+            ),
+          ),
+          for (final (name, emoji, label, clear) in _suggestions)
+            Semantics(
+              container: true,
+              button: true,
+              child: InkWell(
+                onTap: () => setState(() {
+                  _emoji = (name, emoji);
+                  _clear = clear;
+                  _text.text = label;
+                }),
+                child: Container(
+                  constraints: const BoxConstraints(minHeight: 52),
+                  padding: const .symmetric(horizontal: 16, vertical: 8),
+                  child: Row(
+                    spacing: 12,
+                    children: [
+                      EmojiGlyph(name: name, emoji: emoji, size: 18),
+                      Expanded(child: Text(label, style: text.bodyLarge)),
+                    ],
+                  ),
+                ),
+              ),
+            ),
+        ],
+      ),
+    );
+  }
+}
+
+/// Changes the user's picture, name, title and what an admin added.
+class const ProfileScreen(final Me me, {super.key}) extends StatefulWidget {
+  @override
+  State<ProfileScreen> createState() => _ProfileScreenState();
+}
+
+class _ProfileScreenState extends State<ProfileScreen> with ForAccount {
+  late final Profile _before = widget.me.profile;
+  late final _firstName = TextEditingController(text: _before.firstName);
+  late final _lastName = TextEditingController(text: _before.lastName);
+  late final _nickname = TextEditingController(text: _before.nickname);
+  late final _position = TextEditingController(text: _before.position);
+
+  /// A new picture is on its way.
+  bool _sending = false;
+  bool _saving = false;
+
+  /// What an admin added, once the server told.
+  List<DetailField> _details = const [];
+
+  @override
+  void initState() {
+    super.initState();
+    if (widget.me.hasDetails) _loadDetails();
+  }
+
+  @override
+  void dispose() {
+    for (final field in [_firstName, _lastName, _nickname, _position]) {
+      field.dispose();
+    }
+    for (final detail in _details) {
+      detail.dispose();
+    }
+    super.dispose();
+  }
+
+  Future<void> _loadDetails() async {
+    final core = Core.read(context);
+    final own = await core.answer(core.ownDetails.stream, loadOwnDetails);
+    if (mounted && own != null) setState(() => _details = [...own.rows.map(DetailField.new)]);
+  }
+
+  Future<void> _save() async {
+    final core = Core.read(context);
+    // What was wrong the last time.
+    ScaffoldMessenger.of(context).removeCurrentSnackBar();
+    final before = core.me?.profile;
+    final wanted = Profile(
+      firstName: _firstName.text.trim(),
+      lastName: _lastName.text.trim(),
+      nickname: _nickname.text.trim(),
+      position: _position.text.trim(),
+    );
+    if (wanted != before) {
+      if (!mayGo('Change it again.')) return;
+      setState(() => _saving = true);
+      rust.setProfile(account: account, profile: wanted);
+      final saved = await _answered(
+        core,
+        () => core.me?.profile != before,
+        const Duration(seconds: 30),
+      );
+      if (!mounted) return;
+      if (!saved) return setState(() => _saving = false);
+    }
+    final changes = [for (final detail in _details) ?detail.change];
+    if (changes.isNotEmpty) {
+      if (!mayGo('Change it again.')) return;
+      setState(() => _saving = true);
+      final saved = await core.answer(
+        core.ownDetails.stream,
+        () => setOwnDetails(account: account, changes: changes),
+      );
+      if (!mounted) return;
+      if (saved == null) return setState(() => _saving = false);
+    }
+    Navigator.pop(context);
+  }
+
+  /// Changes the picture at once, apart from Save.
+  Future<void> _changePicture(Me me) async {
+    final core = Core.read(context);
+    final picked = await pickPicture(
+      context,
+      title: 'Your picture',
+      remove: 'Remove picture',
+      removable: me.hasPicture,
+      camera: .front,
+    );
+    // The picture is for the server it was picked for.
+    if (picked == null || !mayGo('Change your picture again.')) return;
+    final before = core.avatars[me.id];
+    if (picked.bytes.isEmpty) {
+      await rust.removePicture(account: account);
+    } else {
+      await rust.setPicture(account: account, bytes: picked.bytes, name: picked.name);
+    }
+    if (!mounted) return;
+    setState(() => _sending = true);
+    await _answered(
+      core,
+      () => !identical(core.avatars[me.id], before),
+      const Duration(seconds: 20),
+    );
+    if (mounted) setState(() => _sending = false);
+  }
+
+  Widget _picture(Me me) {
+    final colors = ColorScheme.of(context);
+    return Column(
+      spacing: 4,
+      children: [
+        Stack(
+          alignment: .center,
+          children: [
+            Avatar(userId: me.id, name: me.name, size: 96),
+            if (_sending)
+              Container(
+                width: 96,
+                height: 96,
+                alignment: .center,
+                decoration: BoxDecoration(
+                  color: colors.surface.withValues(alpha: .7),
+                  shape: .circle,
+                ),
+                child: const CircularProgressIndicator(semanticsLabel: 'Changing your picture'),
+              ),
+          ],
+        ),
+        if (me.locks.picture)
+          Padding(
+            padding: const .only(top: 4),
+            child: DefaultTextStyle.merge(textAlign: .center, child: const Note(managedElsewhere)),
+          )
+        else
+          TextButton(
+            onPressed: _sending ? null : () => _changePicture(me),
+            child: const Text('Change picture'),
+          ),
+      ],
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final me = Core.of(context).me ?? widget.me;
+    final locks = me.locks;
+    return Screen(
+      appBar: AppBar(
+        titleSpacing: 0,
+        title: const Text('Edit profile'),
+        bottom: const BarLine(),
+        actions: [
+          if (!(locks.name && locks.nickname && locks.position) ||
+              _details.any((detail) => !detail.locked))
+            BarButton('Save', onPressed: _saving ? null : _save),
+        ],
+      ),
+      body: ListView(
+        keyboardDismissBehavior: .onDrag,
+        padding: const .all(16),
+        children: [
+          Column(
+            spacing: 16,
+            children: [
+              _picture(me),
+              for (final (label, field, locked, note) in [
+                // One note says it for both names.
+                ('First name', _firstName, locks.name, false),
+                ('Last name', _lastName, locks.name, true),
+                ('Nickname', _nickname, locks.nickname, true),
+                ('Job title', _position, locks.position, true),
+              ])
+                LabeledField(
+                  label: label,
+                  controller: field,
+                  words: true,
+                  locked: locked,
+                  note: locked && note ? managedElsewhere : null,
+                  action: field == _position ? .done : .next,
+                ),
+              for (final detail in _details) DetailBox(detail, onChanged: () => setState(() {})),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+}

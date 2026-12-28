@@ -14,6 +14,7 @@ pub mod attachments;
 pub mod avatars;
 pub mod badge;
 pub mod bookmarks;
+pub mod browser;
 #[cfg(target_family = "wasm")]
 mod browser_decode;
 pub mod burn;
@@ -22,8 +23,11 @@ pub mod channel;
 pub mod channel_settings;
 pub mod chrome;
 pub mod clock;
+#[cfg(not(target_family = "wasm"))]
+mod code_colors;
 pub mod composer_draft;
 pub mod composer_history;
+mod confirm;
 pub mod contrast;
 pub mod crash;
 pub mod custom_status;
@@ -32,7 +36,6 @@ pub mod deeplink;
 mod dialog_layer;
 pub mod directory;
 pub mod dnd;
-pub mod dnd_allow;
 pub mod draft_link;
 pub mod drafts;
 pub mod edit_undo;
@@ -40,6 +43,7 @@ pub mod embeds;
 pub mod emoji;
 pub mod emoji_manager;
 pub mod fd_limit;
+pub mod fields;
 pub mod file_preview;
 pub mod file_rename;
 pub mod find_bar;
@@ -51,12 +55,17 @@ pub mod held_deletes;
 pub mod hidden_users;
 pub mod i18n;
 pub mod idle;
+#[cfg(not(target_family = "wasm"))]
 pub mod instance;
 pub mod integrations;
 pub mod interactive;
 pub mod interactive_dialog;
+#[cfg(target_os = "ios")]
+mod ios_files;
 pub mod issue_link;
+mod later;
 pub mod link_check;
+mod link_status;
 pub mod links;
 pub mod live;
 #[cfg(test)]
@@ -72,15 +81,19 @@ pub mod meetings;
 mod memory_pressure;
 pub mod memos;
 pub mod menu;
+pub mod menu_commands;
 pub mod messaging_help;
 pub mod nudges;
 pub mod offline;
-pub mod online_watch;
 pub mod palette;
+mod pane_part;
 pub mod paused_summary;
+pub mod pdf_viewer;
+pub mod people_lists;
 pub mod perf;
 mod pointer_menu;
 pub mod popout;
+mod post_menu;
 mod post_row;
 pub mod preview;
 pub mod priority;
@@ -96,17 +109,20 @@ pub mod scheduled;
 pub mod search_between;
 pub mod secrets;
 pub mod security;
+mod selection_scope;
 pub mod self_note;
 pub mod send_online;
 pub mod server_links;
 pub mod servers;
 pub mod settings;
 pub mod sidebar;
+mod site;
 pub mod slash;
 pub mod source_view;
 #[cfg(not(target_family = "wasm"))]
 mod spelling;
 pub mod style;
+pub mod surface;
 pub mod switcher;
 pub mod team_members;
 pub mod team_settings;
@@ -114,6 +130,7 @@ pub mod teams;
 pub mod thread_snooze;
 pub mod threads;
 pub mod timed_mute;
+mod touch;
 pub mod transcript;
 #[cfg(any(target_os = "linux", target_os = "windows"))]
 pub mod tray;
@@ -126,9 +143,9 @@ mod updater;
 #[path = "updater_web.rs"]
 mod updater;
 pub mod url_handler;
+mod usage;
 pub mod user_groups;
 pub mod user_notes;
-pub mod vip;
 pub mod watch;
 #[cfg(target_family = "wasm")]
 pub mod web_files;
@@ -141,6 +158,7 @@ pub mod webhooks;
 pub mod welcome;
 mod when;
 pub mod why_notified;
+mod window_host;
 
 use gpui_icons::LucideAssetSource;
 use gpui_kit::{
@@ -165,6 +183,9 @@ static AT_LOGIN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::
 
 static DEMO: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 static DEMO_SNAPSHOT: std::sync::OnceLock<&'static [u8]> = std::sync::OnceLock::new();
+/// The IBM Plex files the web page downloaded beside the app (`fonts::plex`).
+#[cfg(target_family = "wasm")]
+static WEB_FONTS: std::sync::OnceLock<Vec<&'static [u8]>> = std::sync::OnceLock::new();
 #[cfg(target_family = "wasm")]
 static DEMO_CONNECT_URL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
@@ -221,6 +242,15 @@ pub fn run() {
     run_with_links(Vec::new());
 }
 
+/// [`run`] over a sample workspace `matty-demo` wrote (the web demo's
+/// `demo.sqlite`) instead of a saved account: nothing connects. For
+/// screenshots and simulator runs without a server.
+#[cfg(not(target_family = "wasm"))]
+pub fn run_demo(snapshot: &'static [u8]) {
+    let _ = DEMO_SNAPSHOT.set(snapshot);
+    run_with_links(Vec::new());
+}
+
 /// [`run`], then handles `links` (a `mattermost://` or `matty://` URL given
 /// on the command line) as if the OS had opened them. Links the OS opens
 /// later arrive the same way, and so do later launches' links, through
@@ -232,10 +262,18 @@ pub fn run_with_links(links: Vec<String>) {
         let _ = links_tx.try_send(link);
     }
     instance::listen(links_tx.clone());
+    // GPUI Kit compiles its platform re-export out on iOS and Android, so a
+    // mobile build opens GPUI's own platform.
+    #[cfg(not(any(target_os = "ios", target_os = "android")))]
     let app = gpui_kit::platform::application().with_assets(LucideAssetSource);
+    #[cfg(any(target_os = "ios", target_os = "android"))]
+    let app = gpui_platform::application().with_assets(LucideAssetSource);
     // macOS calls this for a URL-scheme open, at launch or while running.
     app.on_open_urls(move |urls| {
         for url in urls {
+            // The line that says where it opens comes from the channel's
+            // reader, with the links a later launch or the command line
+            // hands over.
             tracing::info!(link = %deeplink::redacted(&url), "the system opened a link");
             let _ = links_tx.try_send(url);
         }
@@ -266,7 +304,9 @@ pub fn run_with_links(links: Vec<String>) {
 ///
 /// `demo` is a sample workspace `matty-demo` wrote; it opens instead of the
 /// sign-in card while no account is saved. `connect_url` is the page its
-/// "Connect your server" opens instead of the sign-in card.
+/// "Connect your server" opens instead of the sign-in card. `fonts` are the
+/// IBM Plex files the page downloaded beside the app. `site` is the text of
+/// the host's `config.json` ([`site`](mod@site)).
 ///
 /// `threads` runs GPUI's background tasks on web workers. It is off by
 /// default: the main thread may not block in the browser, so when it meets a
@@ -278,7 +318,13 @@ pub fn run_web(
     threads: bool,
     demo: Option<&'static [u8]>,
     connect_url: Option<String>,
+    fonts: Vec<&'static [u8]>,
+    site: Option<String>,
 ) {
+    if let Some(site) = site {
+        site::set(&site);
+    }
+    let _ = WEB_FONTS.set(fonts);
     if let Some(demo) = demo {
         let _ = DEMO_SNAPSHOT.set(demo);
     }
@@ -316,6 +362,8 @@ fn launch(links: async_channel::Receiver<String>, cx: &mut App) {
     // Every saved server runs its own engine, each with its own files.
     #[cfg(not(target_family = "wasm"))]
     fd_limit::raise();
+    #[cfg(not(target_family = "wasm"))]
+    code_colors::limit_search();
     // A cached pane keeps the cached views inside it when it redraws (the
     // messages while the composer changes, #818). Every cached view in Matty
     // observes the state it draws from.
@@ -325,8 +373,10 @@ fn launch(links: async_channel::Receiver<String>, cx: &mut App) {
     ui::theme::init(cx);
     calm_caret(cx);
     i18n::install_builtin(cx);
-    style::install(style::Preset::default(), ThemeMode::Light, cx);
+    style::install_style(&style::Preset::default().style(), ThemeMode::Light, cx);
     let settings = SettingsStore::init(settings::default_path(), cx);
+    // The browser other links go to while Matty is the default one.
+    browser::set_chosen(settings.read(cx).get().links.browser.clone());
     #[cfg(target_family = "wasm")]
     settings::flush_on_page_hide();
     // The cache opens on the sync thread while the rest of the app and the
@@ -343,6 +393,10 @@ fn launch(links: async_channel::Receiver<String>, cx: &mut App) {
     follow_close_to_tray(&settings, cx);
     actions::bind(cx);
     report::init(cx);
+    // Before the main window records this version as the last to run.
+    if site::allows_usage_count() {
+        usage::start(cx);
+    }
     welcome::init(cx);
     #[cfg(not(target_family = "wasm"))]
     menu::init(cx);
@@ -360,9 +414,6 @@ const CARET_BLINKS_FOR: std::time::Duration = std::time::Duration::from_secs(10)
 /// GTK stops after ten seconds by default too.
 fn calm_caret(cx: &mut App) {
     use gpui_kit::component::Theme;
-    if !cx.has_global::<Theme>() {
-        return;
-    }
     Theme::global_mut(cx).cursor_blink =
         gpui_kit::base::input::CursorBlink::default().with_idle_timeout(CARET_BLINKS_FOR);
     Theme::sync_base(cx);
@@ -377,11 +428,8 @@ struct MainHandle {
 
 impl gpui_kit::Global for MainHandle {}
 
-/// How closing the main window keeps Matty running: on macOS it hides the
-/// app, as the official desktop app does, so the window, every server's
-/// connection and its notifications carry on and the same window comes
-/// back. Closing the window outright stopped all of that until a dock click
-/// opened a new one (#929). Elsewhere closing quits, or goes to the tray.
+/// A test's stand-in for hiding the app when the main window closes, as
+/// macOS does.
 struct CloseHides {
     hide: std::rc::Rc<dyn Fn(&mut App)>,
 }
@@ -449,21 +497,46 @@ fn hide_for_close(cx: &mut App) {
     });
 }
 
+/// What runs in the main window once it is up.
+type InMainWindow = Box<
+    dyn FnOnce(
+            &mut main_window::MainWindow,
+            &mut Window,
+            &mut gpui_kit::Context<main_window::MainWindow>,
+        ) + Send,
+>;
+/// Waiting for the main window, which is closed or still opening: each
+/// runs in it before its first frame.
+static WAITING_FOR_WINDOW: std::sync::Mutex<Vec<InMainWindow>> = std::sync::Mutex::new(Vec::new());
+/// The main window is on its way up: nothing opens a second one.
+static WINDOW_OPENING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// Brings the main window forward, opening a new one if the user closed
-/// it, and runs `then` in it.
+/// it, and runs `then` in it: at once in a window that is up, otherwise
+/// before the new one's first frame, so nothing is dropped on the way and
+/// nothing is drawn that the link is about to replace.
 pub(crate) fn show_main_window(
     cx: &mut App,
     then: impl FnOnce(
         &mut main_window::MainWindow,
         &mut Window,
         &mut gpui_kit::Context<main_window::MainWindow>,
-    ) + 'static,
+    ) + Send
+    + 'static,
 ) {
     let open = cx
         .try_global::<MainHandle>()
         .is_some_and(|main| main.view.upgrade().is_some() && cx.windows().contains(&main.window));
     if !open {
-        open_main_window(cx);
+        WAITING_FOR_WINDOW
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push(Box::new(then));
+        if !WINDOW_OPENING.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            open_main_window(cx);
+        }
+        cx.activate(true);
+        return;
     }
     let Some((handle, view)) = cx
         .try_global::<MainHandle>()
@@ -480,19 +553,105 @@ pub(crate) fn show_main_window(
     });
 }
 
+/// Runs what waited for the window, in it, before its first frame.
+fn run_waiting_for_window(
+    main: &gpui_kit::Entity<main_window::MainWindow>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let waiting = std::mem::take(
+        &mut *WAITING_FOR_WINDOW
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    );
+    for then in waiting {
+        main.update(cx, |main, cx| then(main, window, cx));
+    }
+}
+
+/// Where a link the OS or a later launch hands over goes, sorted before
+/// the window moves (#2458): a page of the server shown or of a saved one,
+/// a `matty://` link or an SSO hand-off is Matty's to show; a page of any
+/// other site goes to the browser without the window coming forward, or
+/// opening at all; anything else is ignored, with a line.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HandOver {
+    Show,
+    Forward,
+    Ignore,
+}
+
+fn hand_over(link: &str, cx: &App) -> HandOver {
+    // A second launch or a dock click with no link brings the window
+    // forward, as before (#84, #614).
+    if link.is_empty() {
+        return HandOver::Show;
+    }
+    let Some(parsed) = deeplink::DeepLink::parse(link) else {
+        tracing::info!(link = %deeplink::redacted(link), "ignored a link Matty does not handle");
+        return HandOver::Ignore;
+    };
+    match parsed {
+        deeplink::DeepLink::WebPage { host, path, .. } => {
+            // The preview has one server and no saved ones, as the window
+            // reads it (MainWindow::page_server).
+            let (saved, shown) = if crate::preview::enabled() {
+                (Vec::new(), Some(main_window::PREVIEW_SERVER.to_owned()))
+            } else {
+                page_inputs(cx)
+            };
+            let saved: Vec<&str> = saved.iter().map(String::as_str).collect();
+            if matches!(
+                server_links::page_server(&host, &path, shown.as_deref(), &saved),
+                server_links::PageServer::Unsaved { .. }
+            ) {
+                HandOver::Forward
+            } else {
+                HandOver::Show
+            }
+        }
+        _ => HandOver::Show,
+    }
+}
+
+/// The servers saved in Settings and the one shown, by address.
+fn page_inputs(cx: &App) -> (Vec<String>, Option<String>) {
+    let store = settings::SettingsStore::global(cx);
+    let settings = store.read(cx).get();
+    let saved: Vec<String> = settings
+        .servers
+        .iter()
+        .map(|server| server.server.clone())
+        .collect();
+    let shown = settings
+        .current_server()
+        .and_then(|index| saved.get(index).cloned());
+    (saved, shown)
+}
+
 /// Hands each link the OS or a later launch opens to the main window, for
-/// as long as the app runs, so a closed window does not drop them.
+/// as long as the app runs, so a closed window does not drop them. A page
+/// of another site goes straight to the browser.
 fn follow_links(links: async_channel::Receiver<String>, cx: &mut App) {
     cx.spawn(async move |cx| {
         while let Ok(link) = links.recv().await {
-            cx.update(|cx| {
-                show_main_window(cx, move |main, window, cx| {
-                    main.open_link(&link, window, cx)
-                });
+            cx.update(|cx| match hand_over(&link, cx) {
+                HandOver::Forward => browser::open(&link, cx),
+                HandOver::Show => show_main_window(cx, move |main, window, cx| {
+                    main.open_deep_link(&link, window, cx)
+                }),
+                HandOver::Ignore => {}
             });
         }
     })
     .detach();
+}
+
+/// The theme and in-memory settings, which every view reads as it draws.
+#[cfg(test)]
+pub(crate) fn init_for_tests(cx: &mut gpui_kit::App) {
+    ui::theme::init(cx);
+    settings::SettingsStore::init(None, cx);
 }
 
 /// Hooks for the crate's integration tests: the app set up as `launch` does
@@ -508,13 +667,14 @@ pub mod test_support {
     pub fn init(cx: &mut App) {
         cx.set_global(TestWindow);
         crate::ui::theme::init(cx);
-        crate::style::install(
-            crate::style::Preset::default(),
+        crate::style::install_style(
+            &crate::style::Preset::default().style(),
             crate::ui::theme::ThemeMode::Light,
             cx,
         );
         crate::fonts::load(cx);
-        crate::settings::SettingsStore::init(None, cx);
+        let settings = crate::settings::SettingsStore::init(None, cx);
+        crate::browser::set_chosen(settings.read(cx).get().links.browser.clone());
         crate::actions::bind(cx);
     }
 
@@ -555,11 +715,19 @@ pub mod test_support {
         sent_to_tray
     }
 
+    /// How many settings there are, how many are behind "More options", and
+    /// those the search doesn't find by their title.
+    pub fn unfound_settings(
+        view: &AnyView,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (usize, usize, Vec<String>) {
+        main(view).update(cx, |main, cx| main.unfound_settings_for_tests(window, cx))
+    }
+
     /// Whether the main window's sidebar marks `id` unread.
     pub fn is_unread(view: &AnyView, id: &str, cx: &App) -> bool {
-        view.clone()
-            .downcast::<crate::main_window::MainWindow>()
-            .is_ok_and(|main| main.read(cx).is_unread_for_tests(id, cx))
+        main(view).read(cx).is_unread_for_tests(id, cx)
     }
 
     /// Whether the main window's channel view counts itself shown: on
@@ -570,11 +738,7 @@ pub mod test_support {
 
     /// Split view's second channel and the bodies of its posts (#222).
     pub fn split(view: &AnyView, cx: &App) -> Option<(String, Vec<String>)> {
-        let main = view
-            .clone()
-            .downcast::<crate::main_window::MainWindow>()
-            .ok()?;
-        main.read(cx).split_for_tests(cx)
+        main(view).read(cx).split_for_tests(cx)
     }
 
     fn main(view: &AnyView) -> gpui_kit::Entity<crate::main_window::MainWindow> {
@@ -603,6 +767,11 @@ pub mod test_support {
         main(view).update(cx, |main, cx| main.sync_teams_for_tests(teams, window, cx));
     }
 
+    /// The menu commands the palette last opened with: id, label and key.
+    pub fn palette_commands(view: &AnyView, cx: &App) -> Vec<(String, String, Option<String>)> {
+        main(view).read(cx).palette_commands_for_tests(cx)
+    }
+
     /// The main pane's channel.
     pub fn main_channel(view: &AnyView, cx: &App) -> Option<String> {
         main(view).read(cx).main_channel_for_tests()
@@ -622,14 +791,13 @@ pub mod test_support {
         (drafted, model.drafts)
     }
 
-    /// Whether the messaging help is open.
     pub fn messaging_help_open(view: &AnyView, cx: &App) -> bool {
         main(view).read(cx).messaging_help_open_for_tests(cx)
     }
 
     /// Whether split view's second pane shows and has focus.
     pub fn second_pane_focused(view: &AnyView, cx: &App) -> bool {
-        main(view).read(cx).second_focused_for_tests()
+        main(view).read(cx).second_focused()
     }
 
     /// Whether the main window's toast area holds a toast.
@@ -637,7 +805,6 @@ pub mod test_support {
         main(view).read(cx).toasts_shown_for_tests(cx)
     }
 
-    /// A click on the notification about `post` in `channel`.
     pub fn click_notification(
         view: &AnyView,
         channel: &str,
@@ -655,9 +822,9 @@ pub mod test_support {
         main(view).update(cx, |main, cx| main.split_ask_for_tests(ask, cx));
     }
 
-    /// Split view's second pane asks to copy `post`'s link.
-    pub fn split_copy_link(view: &AnyView, post: &str, cx: &mut App) {
-        main(view).update(cx, |main, cx| main.split_copy_link_for_tests(post, cx));
+    /// The channel in split view's second pane asks for `event`.
+    pub fn split_event(view: &AnyView, event: crate::channel::ChannelEvent, cx: &mut App) {
+        main(view).update(cx, |main, cx| main.split_event_for_tests(event, cx));
     }
 }
 
@@ -874,8 +1041,21 @@ fn follow_close_to_tray(settings: &Entity<SettingsStore>, cx: &mut App) {
 /// X11 class that desktops match to `packaging/linux/dev.arya.matty.desktop`.
 pub const APP_ID: &str = "dev.arya.matty";
 
+/// The display a window's saved bounds are on. The Windows backend checks
+/// them against the selected display, not the whole desktop: without a
+/// display ID it checks the primary monitor and discards positions saved
+/// on other monitors.
+#[cfg(target_os = "windows")]
+pub(crate) fn display_of(bounds: WindowBounds, cx: &App) -> Option<gpui_kit::DisplayId> {
+    let center = bounds.get_bounds().center();
+    cx.displays()
+        .into_iter()
+        .find(|display| display.bounds().contains(&center))
+        .map(|display| display.id())
+}
+
 fn window_options(cx: &App) -> WindowOptions {
-    let saved = SettingsStore::global(cx).read(cx).get().window;
+    let saved = crate::settings::get(cx).window;
     let bounds = match saved {
         Some(geometry) => {
             let bounds = Bounds::new(
@@ -897,17 +1077,8 @@ fn window_options(cx: &App) -> WindowOptions {
             cx,
         )),
     };
-    // The Windows backend checks the saved bounds against the selected
-    // display, not the whole desktop. Without a display ID it checks the
-    // primary monitor and discards positions saved on other monitors.
     #[cfg(target_os = "windows")]
-    let display_id = saved.and_then(|_| {
-        let center = bounds.get_bounds().center();
-        cx.displays()
-            .into_iter()
-            .find(|display| display.bounds().contains(&center))
-            .map(|display| display.id())
-    });
+    let display_id = saved.and_then(|_| display_of(bounds, cx));
     WindowOptions {
         window_bounds: Some(bounds),
         window_min_size: Some(size(px(MIN_WINDOW.0), px(MIN_WINDOW.1))),
@@ -922,7 +1093,7 @@ fn window_options(cx: &App) -> WindowOptions {
 /// windowed size and goes full screen once drawn: X11 ignores full screen
 /// asked for at creation.
 fn reopen_full_screen(window: &mut Window, cx: &App) {
-    let saved = SettingsStore::global(cx).read(cx).get().window;
+    let saved = crate::settings::get(cx).window;
     if saved.is_some_and(|geometry| geometry.fullscreen) {
         window.on_next_frame(|window, _| {
             if !window.is_fullscreen() {
@@ -976,7 +1147,7 @@ fn expect_opened<V: 'static>(opened: Task<gpui_kit::Result<WindowHandle<V>>>, cx
 /// as the Mattermost desktop app does.
 fn start_minimized_at_login(window: &Window, cx: &App) {
     let asked = AT_LOGIN.load(std::sync::atomic::Ordering::Relaxed)
-        && SettingsStore::global(cx).read(cx).get().launch_minimized;
+        && crate::settings::get(cx).launch_minimized;
     if !asked {
         return;
     }
@@ -990,11 +1161,13 @@ fn start_minimized_at_login(window: &Window, cx: &App) {
     });
 }
 
-fn track_main_window(main: &Entity<main_window::MainWindow>, window: &Window, cx: &mut App) {
+fn track_main_window(main: &Entity<main_window::MainWindow>, window: &mut Window, cx: &mut App) {
     cx.set_global(MainHandle {
         window: window.window_handle(),
         view: main.downgrade(),
     });
+    WINDOW_OPENING.store(false, std::sync::atomic::Ordering::SeqCst);
+    run_waiting_for_window(main, window, cx);
 }
 
 /// View → Toggle dark mode: the opposite of what's on screen, which
@@ -1013,13 +1186,13 @@ pub(crate) fn toggle_dark_mode(cx: &mut App) {
         ThemeMode::Dark => ThemeChoice::Light,
         ThemeMode::Light => ThemeChoice::Dark,
     };
-    store.update(cx, |store, cx| store.update(cx, |s| s.theme = choice));
+    crate::settings::change(cx, |s| s.theme = choice);
 }
 
 /// Applies the theme choice from settings, following the OS when it is
 /// `System`, and the text scale and zoom.
 pub(crate) fn apply_theme(window: &Window, cx: &mut App) {
-    let settings = SettingsStore::global(cx).read(cx).get().clone();
+    let settings = crate::settings::get(cx).clone();
     let choice = settings.theme;
     let mode = match choice {
         ThemeChoice::Light => ThemeMode::Light,
@@ -1074,6 +1247,40 @@ pub(crate) fn apply_theme(window: &Window, cx: &mut App) {
 
 #[cfg(test)]
 mod tests {
+    /// #2458: a page of another site is not Matty's to show, so it goes to
+    /// the browser without the window; a `matty://` link is; a mailto or
+    /// a non-link is ignored, not handed to anyone.
+    #[gpui_kit::test]
+    fn a_page_of_another_site_goes_on_and_a_mailto_is_ignored(cx: &mut gpui_kit::TestAppContext) {
+        use super::HandOver::{Forward, Ignore, Show};
+        cx.update(|cx| {
+            crate::test_support::init(cx);
+            assert_eq!(
+                super::hand_over("https://elsewhere.example.org/news", cx),
+                Forward
+            );
+            assert_eq!(super::hand_over("https://chat.example.com", cx), Forward);
+            assert_eq!(
+                super::hand_over("", cx),
+                Show,
+                "a second launch with no link"
+            );
+            assert_eq!(super::hand_over("not a link", cx), Ignore);
+            assert_eq!(super::hand_over("mailto:ana@example.com", cx), Ignore);
+            assert_eq!(
+                super::hand_over("matty://chat.example.com/matty/pl/abc", cx),
+                Show
+            );
+            assert_eq!(
+                super::hand_over(
+                    "mattermost://chat.example.com/login/desktop?client_token=a&server_token=b",
+                    cx
+                ),
+                Show
+            );
+        });
+    }
+
     /// #795: the caret stops blinking a while after the last edit.
     #[gpui_kit::test]
     fn the_caret_stops_blinking_when_idle(cx: &mut gpui_kit::TestAppContext) {

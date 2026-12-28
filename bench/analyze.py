@@ -3,26 +3,8 @@
 
     bench/analyze.py bench/out/runs/<timestamp>
 
-Comparative latencies come from the screen recording. The input driver drew a
-barcode under the app window at the instant it sent each input; this script
-finds the frame where each barcode first appears and then looks at what the
-app region did after it:
-
-- first change: the first frame after the input in which the app region
-  changed noticeably (more than 0.15% of its pixels). For a quick-switcher
-  jump this is usually the switcher closing.
-- ready: the end of the last noticeable change before the app region stayed
-  still for 600ms (1s for launches), capped at the next input. This is when
-  the screen stopped changing: the channel, thread or images are drawn.
-- scrolling: during the scroll input, the share of captured frames in which
-  the picture moved (frames per second actually shown), the longest freeze
-  and the number of hitches (freezes of 50ms or more).
-- typing: keypress to the first change in the composer band.
-
-CPU and memory come from the process samples (the app and every helper
-process it started; Electron runs several). CPU% is per core, so 100% is one
-core busy. Memory is the summed resident size and, on macOS, the physical
-footprint that Activity Monitor shows.
+How each number is measured: bench/README.md. "Ready" is also capped at the
+next input.
 
 Needs numpy (bench/setup installs it in bench/.venv) and ffmpeg/ffprobe.
 """
@@ -229,10 +211,9 @@ def analyze_app(d: Path) -> dict:
         if (d / "memory.jsonl").exists() else []
     perf, switches = perf_samples(d)
     out = {}
-    starts = []
-    for meta_path in sorted(d.glob("*.json")):
-        if meta_path.name in ("results.json",):
-            continue
+    starts, start_names = [], []
+    # By length first, so startup-10 comes after startup-9.
+    for meta_path in sorted(d.glob("*.json"), key=lambda p: (len(p.name), p.name)):
         meta = json.loads(meta_path.read_text())
         if "scenario" not in meta:
             continue
@@ -291,25 +272,36 @@ def analyze_app(d: Path) -> dict:
             res["markers_seen"] = f"{sum(1 for e in ordered if at[e['seq']][1])}/{len(evs)}"
             nexts = {e["seq"]: (vt[ordered[i + 1]["seq"]] if i + 1 < len(ordered) else rows[-1][0])
                      for i, e in enumerate(ordered)}
-            navs, keys = [], []
+            navs, keys, key_list = [], [], []
             for e in ordered:
                 t0 = vt[e["seq"]]
                 if e["name"] == "launch":
                     first, ready = response(rows, t0, t0 + 30, area, quiet=1.0, fps=fps)
                     res["first_paint_ms"], res["ready_ms"] = (round(first) if first else None), (round(ready) if ready else None)
                 elif e["name"] == "nav":
-                    first, ready = response(rows, t0, min(nexts[e["seq"]], t0 + 8), area, fps=fps)
+                    # A thread can sit on "Loading" for seconds, and nothing else
+                    # happens before the next input: wait for the replies.
+                    quiet = 8 if name == "thread" else 0.6
+                    first, ready = response(rows, t0, min(nexts[e["seq"]], t0 + 8), area, quiet=quiet, fps=fps)
                     navs.append({"target": e.get("target"), "round": e.get("round"), "first_ms": first, "ready_ms": ready})
                 elif e["name"] == "key":
                     lat = None
                     for t, _, _, comp, _ in rows:
+                        # The input driver shows the marker and sends the key
+                        # together, so an app that draws the glyph within the
+                        # same captured frame changes the composer in the
+                        # marker's own frame. That is one frame or less.
+                        if abs(t - t0) <= 1e-4 and comp > 6:
+                            lat = 1000 / fps
+                            break
                         if t > t0 + 1e-4 and t < t0 + 0.6 and comp > 6:
                             lat = (t - t0) * 1000
                             break
                         if t >= t0 + 0.6:
                             break
                     keys.append(lat)
-                elif e["name"].endswith("-start"):
+                    key_list.append({"ch": e.get("ch"), "ms": round(lat) if lat is not None else None})
+                elif e["name"].endswith("-start") and e["name"] != "traffic-start":
                     tag = e["name"][:-6]
                     end = next((x for x in ordered if x["name"] == f"{tag}-end" and x["seq"] > e["seq"]), None)
                     if end:
@@ -338,15 +330,14 @@ def analyze_app(d: Path) -> dict:
                 res["key_ms_median"] = med(keys)
                 res["key_ms_p95"] = p95(keys)
                 res["keys_missed"] = sum(1 for k in keys if k is None)
-            if name in ("idle", "idle-events", "settle") and t_begin and t_end and t_begin in mono.values():
-                b = next(e for e in ordered if e["name"] == "begin")
-                en = next((e for e in ordered if e["name"] == "end"), None)
-                if en:
-                    seg = [r for r in rows if vt[b["seq"]] + 0.5 < r[0] <= vt[en["seq"]]]
-                    res["idle_repaints"] = sum(1 for r in seg if r[2] > SMALL_PX)
-                    res["idle_seconds"] = round(vt[en["seq"]] - vt[b["seq"]] - 0.5, 1)
+                res["keys"] = key_list
+            if name in ("idle", "idle-events", "settle") and b and en:
+                seg = [r for r in rows if vt[b["seq"]] + 0.5 < r[0] <= vt[en["seq"]]]
+                res["idle_repaints"] = sum(1 for r in seg if r[2] > SMALL_PX)
+                res["idle_seconds"] = round(vt[en["seq"]] - vt[b["seq"]] - 0.5, 1)
         if name.startswith("startup-"):
             starts.append(res)
+            start_names.append(name)
         else:
             out[name] = res
     if starts:
@@ -360,7 +351,7 @@ def analyze_app(d: Path) -> dict:
             "footprint_mb_end_median": med([s.get("footprint_mb_end") for s in starts]),
             "cpu_pct_median": med([s.get("cpu_pct") for s in starts]),
             "procs": starts[-1].get("procs"),
-            "clips": {f"startup-{i + 1}": s.get("clip") for i, s in enumerate(starts)},
+            "clips": {name: s.get("clip") for name, s in zip(start_names, starts)},
         }
     if stolen:
         out["focus_stolen"] = stolen

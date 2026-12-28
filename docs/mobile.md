@@ -1,0 +1,281 @@
+# Matty on phones
+
+Matty's iPhone and Android apps are one **Flutter** app over the same Rust core
+as the desktop app (Arya's decision, 23 December 2026). Flutter only draws.
+Everything that knows Mattermost stays in Rust.
+
+It signs in to a Mattermost server, or opens a demo workspace: Home, direct
+messages, channels, threads and the menu a held message opens.
+
+## Design
+
+Plain and standard on purpose (Arya's decision, 24 December 2026): it should
+look like the chat apps people already know, and need no learning.
+
+- Four tabs: Home, Messages, Activity and You. A channel or a thread covers
+  them.
+- The phone's own font, white or dark grey, and one blue for what can be
+  tapped. Red is only for mentions and the "New messages" line.
+- Colors and text sizes are in `lib/theme.dart`. Screens take them from
+  `ColorScheme.of(context)` and `TextTheme.of(context)`.
+- Everything that can be tapped is 44 points or more, and every screen has to
+  fit text at twice the size.
+- Text is 28 for a tab's title, 20 for the team, 17 for a channel's title, 16
+  for messages and rows, 14 for headers and counts, and 13 for times. Boxes to
+  type in are 44 high, bars 52, the tab bar 54, a row
+  of filters 32 as on the iPhone (with a 44 high tap area) and icons 20 or 24.
+  Use these before adding a new size.
+- Icons come from Lucide (`LucideIcons`), not Material's `Icons`.
+
+## Run it
+
+You need [Flutter](https://docs.flutter.dev/get-started) 3.50.4 or newer,
+[rustup](https://rustup.rs), and Xcode for the iPhone or Android Studio (with
+its NDK) for Android.
+
+```sh
+scripts/mobile setup    # once; about 5 minutes
+scripts/mobile run      # on an open simulator, emulator or plugged-in phone
+```
+
+The first run compiles the Rust side and takes a few minutes. After that:
+
+| You changed | Do |
+| --- | --- |
+| Dart | Save, then press `r` in the terminal: about a second, and the app stays where it was |
+| Rust, but nothing in `crates/matty-mobile/src/api` | Stop and run again |
+| Rust in `crates/matty-mobile/src/api` | `scripts/mobile bridge`, then run again |
+
+Hot reload never picks up Rust. Pressing `R` (hot restart) starts the Dart side
+over and opens the account that was open.
+
+To try signing in without a server, run `dart tool/server.dart` in
+`apps/mobile`. It is a small stand-in with one team.
+
+## How the pieces fit
+
+```
+apps/mobile/lib            Flutter screens: sign in, home, activity, you, conversation, message, lists
+apps/mobile/lib/transitions.dart  how one screen slides over another
+apps/mobile/lib/core.dart  the latest of everything Rust sent
+apps/mobile/lib/src/rust   generated Dart: never edit it
+        |
+crates/matty-mobile/src/frb_generated.rs   generated Rust: never edit it
+crates/matty-mobile/src/api                what Dart can see: rows and actions
+crates/matty-mobile/src                    turns the engine's changes into rows
+        |
+matty-model    the rules, such as what a link opens; also under the desktop app
+matty-sync, matty-store, matty-api, matty-markdown    the core, also under the desktop app
+```
+
+## How the bridge works
+
+Dart can call functions in a C library. Writing that by hand is tedious and
+easy to get wrong, so
+[flutter_rust_bridge](https://cjycode.com/flutter_rust_bridge/) does it.
+`scripts/mobile bridge` reads the public types and functions in
+`crates/matty-mobile/src/api` and writes matching ones in Dart, plus the code
+that carries values across.
+
+**Dart asks Rust for something** by calling an ordinary function. This one is
+in `api/actions.rs`:
+
+```rust
+pub fn open_channel(channel_id: String) { ... }
+```
+
+and Dart calls it as:
+
+```dart
+import 'src/rust/api/actions.dart' as rust;
+
+rust.openChannel(channelId: channel.id);
+```
+
+It runs on a Rust thread, so it never holds up a frame. It returns no messages:
+they come back the other way.
+
+**Rust tells Dart what changed** through one stream, which `open_account` and
+`open_demo` return.
+Each event is a whole list of rows, ready to draw, that replaces the last one:
+
+1. The sync engine reports a change.
+2. `session.rs` turns it into a `CoreEvent`, such as `Channel { id, posts }`.
+3. `lib/core.dart` stores it and tells its listeners.
+4. Every widget that called `Core.of(context)` is built again.
+
+So a screen asks for what it needs when it opens, reads the rows from `Core`,
+and asks Rust to stop when it closes. `Conversation` in
+`lib/conversation.dart` is a complete example.
+
+**Nothing may move after a screen opens.** `openConversation` waits for the
+messages and pictures before it slides the screen in, at most half a second.
+While a screen slides, `Core` holds back what Rust sends (`Transitions`) and
+shows it when the slide ends.
+
+**A Rust `struct` becomes a Dart class, and an `enum` with data becomes a
+sealed class,** so Dart's `switch` tells you when you missed a case. `Vec<u8>`
+arrives as `Uint8List`, `Option<T>` as `T?`, and an `Err` or a panic as an
+exception.
+
+**You never build Rust yourself.** Flutter runs `apps/mobile/hook/build.dart`
+before each build. It compiles `crates/matty-mobile` for the phone and puts the
+library in the app. There is no CocoaPods or Gradle setup for it. What it
+compiled is in `apps/mobile/.dart_tool/rust`, which `flutter clean` deletes.
+
+**Android checks certificates in Java,** which Rust calls through
+`rustls-platform-verifier`. Its Kotlin half comes from the maintainers' own
+Maven repository, in the version that `Cargo.lock` names
+(`android/app/build.gradle.kts`). `MainActivity.kt` hands Rust the app's
+context (`src/android.rs`) before anything connects; without that, the first
+HTTPS connection fails. R8 must keep the Kotlin half (`proguard-rules.pro`). An
+authority that the user added in Android's settings counts as well.
+
+## Signing in
+
+`api/account.rs` finds the server, signs in, and answers with an account: a
+string that holds the session. Dart keeps every account in the phone's
+keychain and nowhere else (`Accounts` in `lib/accounts.dart`), and gives the
+one to show to `open_account`. One account is open at a time; opening another
+closes it. The others stay connected as well (`watch.rs`), which is how the
+list of servers and the team menu say what is unread on them.
+
+- What the account has loaded is in `accounts/` in the app's own folder, and
+  pictures are in its cache. Signing out leaves a file in `left/` with the
+  account's key, drops the session and then deletes both. While that file is
+  there the account does not open, and the next start deletes what is left.
+  Nobody can switch servers until the open one has signed out. When the server
+  ends a session they stay, so signing in again is quick and drafts are kept.
+- A file the user opens is in that cache too, in `opened/`, until the next start.
+- A server may sit behind a proxy that wants an
+  [authentication secret](https://docs.mattermost.com/deployment-guide/server/pre-authentication-secrets).
+  The field for it shows once a server asks. The secret is kept with the
+  session in the keychain and goes to that server only. When it changes, Home
+  and the open conversation offer to enter the new one.
+- GitLab, Google, SAML and the like sign in on the server's own page, in the
+  phone's browser sheet. It uses the desktop app's way: the page opens
+  `mattermost://…/login/desktop` with a token for this sign-in only. The sheet
+  catches that address itself, so no other app can take the token. On Android
+  that needs a browser with Auth Tab (Chrome 137 or newer); do not register
+  the address in the manifest, where any app can claim it too.
+- A `matty://` or `mattermost://` link that another app opens leads to its
+  message, channel or person, on whichever of the user's servers it is
+  (`followFromOutside` in `lib/links.dart`, `arrive` in `src/account.rs`).
+  Flutter hands it over as a route, so there is no plugin for it. Anyone can
+  make such a link, so it only ever shows a place: `/login/desktop`, every
+  other page and servers the user does not have are left alone. Android
+  registers `mattermost://` only for the paths of those three places. An iPhone
+  cannot be told paths, but its browser sheet gets the sign-in address before
+  any app does.
+- After three failed tries to connect, a line above the tabs says so. What the
+  phone has stays readable.
+
+## Sharing from other apps
+
+Matty is in the phone's share sheet for text, links, photos and files. It asks
+for a channel or a person, and opens the conversation with everything in its
+box. Nothing is sent until the user does it. `lib/sharing.dart` asks for what
+was shared over the channel `matty/share`, once someone is signed in.
+
+- **Android** starts `ShareActivity` (`ShareIn.kt`), which hands over to the
+  one `MainActivity` there is. Without it, each share would open a second
+  Matty. Files are copied into the cache, up to the server's limits. Only
+  `content://` addresses of other apps are read: anyone can make the intent,
+  and a `file://` one or one of Matty's own providers could name its own data.
+  A share waits in memory, so it is gone when Android closes Matty.
+- **The iPhone** runs the extension in `ios/Share`, a program of its own. It
+  copies everything into the app group both have (`Handover.swift`) and opens
+  `matty://share`, which only tells Matty to look there. What nobody takes in a
+  day goes. The sheet offers Matty for at most ten of a kind.
+- The copies stay in `shared/` in the cache until the next start.
+- What is shared is for the server the place was picked on. When another opens
+  meanwhile, it stops and says so.
+- `admit` in `crates/matty-model/src/attachments.rs` decides which files fit,
+  for the desktop app as well.
+
+The app group is `group.` and the app's identifier, and the extension's
+identifier is the app's with `.share`. A simulator needs no signing for them.
+To run on an iPhone, choose your team for both targets in Xcode.
+
+## Add something to the bridge
+
+To show who is online, for example:
+
+1. In `api/rows.rs`, add `online: bool` to `ChannelRow`.
+2. In `session.rs`, handle the engine's change for it in `State::apply`, and
+   fill the field in where the row is made. `matty_sync::ChangeSet` lists
+   everything the engine reports.
+3. Run `scripts/mobile bridge`. `channel.online` now exists in Dart.
+
+For something the user does, add a function to `api/actions.rs` that sends one
+of `matty_sync::Command`'s variants, then run `scripts/mobile bridge`.
+
+Rules:
+
+- **Decisions stay in Rust.** If Dart needs an `if` about Mattermost data (is
+  this unread, what is this person called, may they delete this), it wants a
+  field on a row instead.
+- **What the user writes names its account.** Another can open while a screen
+  closes, so a function that sends text or files takes the account's key and
+  goes through `session::act_on`, which refuses when another is open. The
+  screen says so with `MattyCore.moved`.
+- **Only public types and functions go in `api/`.** The generator tries to
+  bridge anything it finds there.
+- **Commit the generated files**, and never edit them. CI fails when they don't
+  match `api/`.
+- The GPUI components of the desktop app are not used here; the phone app has
+  its own widgets.
+
+## What the bridge has
+
+| Works | Not there yet |
+| --- | --- |
+| Signing in with a password (the server's own or AD/LDAP), a code, the server's own page or a token; staying signed in; more than one server, with what is unread on each; what the server announces to everyone, and its terms of service; signing out | |
+| The user's status, availability, picture, name, job title and what an admin added to profiles, which also shows for others; light or dark; changing the password; the devices they are signed in on, and signing them out; deactivating the account; multi-factor authentication and personal access tokens; the apps they let act for them; what notifies them, and their keywords; how names, times, messages and unread channels show, on all their devices; the app's and the server's version, licenses and reporting a problem | |
+| Teams, sections, channels, direct messages, with unread and mention counts; opening a channel at its first unread message; opening on the team used last; favorites, muting for a while or for good, and what a channel notifies the phone about; words marked in one channel's messages; sections made, renamed, sorted, muted, closed, moved and deleted on every device, and channels moved between them; joining a team that is open or with an invite link, making one, its name, icon, what it is for, who can join and its invite link, leaving one, who is in it, its admins, adding and inviting people, or guests to a few channels, and marking all of it read; user groups, who is in them, making and changing them | Notifying for the words of one channel: only the server sends notifications to phones |
+| Browsing, joining, creating, renaming, archiving and leaving channels, reading archived ones and bringing them back, making one private or public, turning a group message into a private channel, their purpose, header, pinned messages, banner, bookmarks and the user's own links; who is in one, adding and removing people, choosing its admins; only what the user's roles allow | |
+| Direct messages' last message and who is online, starting a new one, closing one; hiding someone's messages and those with a muted word | Keeping hidden people's messages from notifying the phone |
+| Messages as formatted blocks, code in the colors of its language, the "New messages" line, older messages; who is typing; bots, integrations under the names and pictures they post with, and what an AI agent wrote; what is important or urgent, acknowledging what asks for it, and who did; messages that burn once read, with the time left | |
+| Searching channels, people, messages and files, with the phone's own messages shown first or when the server does not answer, in one channel or every team, narrowed by day, person, channel and kind, and opening a message where it is; recent and pinned searches, and help with terms such as `from:`; saved messages; jumping to a day in a channel; a channel's files, by kind and sender, and public links to them | |
+| Threads and following them, sending, slash commands with what the server suggests for them; people, groups, channels and emoji suggested while typing, a question before a message notifies many people or looks like a slip, and adding those a mention missed; drafts with their files, any emoji as a reaction, the server's own emoji, adding and deleting them, saving, pinning, marking unread, reminders, editing, what a message said before and bringing it back, deleting, trying again what was not sent, forwarding to a channel or a person, moving one of the user's own messages or, where the server allows it, a whole thread to another channel, reporting to the reviewers; sending later, once or every week for a while, with a list of what waits; marking a new message as important or urgent and asking for acknowledgement, or notifying again and again until it comes; only what the user's roles and the server's limits on length and reactions allow | Sending when someone is back online |
+| Activity: mentions of the user, by name, group or their own keywords, and followed threads with their newest reply; putting either away until later, marking a mention as done, pinning a thread to the top or marking it unread | |
+| Private notes about people, channels and saved messages; saved messages marked as done or given a day to be done by; saved replies, made, changed, pinned to a channel and added to a message; own names and color tags for channels; hiding a channel from Home | Hiding notes while the screen is shared |
+| Profile pictures, custom emoji; attaching photos and files within the server's limits, also from other apps' share sheets, opening, sharing and saving them; cards from integrations with their buttons, menus and forms, and what they answer only the user; managing a team's webhooks, slash commands, bot accounts, OAuth apps and outgoing OAuth connections | |
+| GIFs, where the server has its picker on; previews of links and quoted messages; joining a meeting from its link; links to people, channels, hashtags and messages open in the app, also on another server the user has, and from other apps; pictures written into a message; taking a preview off the user's own message | |
+| Notifications on an iPhone, once the server has [Matty's plugin](notifications.md) | Android; translations |
+
+## Checks
+
+`Check` runs the Rust side's lints with every other crate's. On a pull request
+that touches the app or its bridge, the `Mobile` workflow runs `scripts/mobile
+check`: the generated code is up to date, formatting and `flutter analyze`.
+
+The phone app has no tests of its own for now (Arya's decision, 25 December
+2026). They come back together once the app is in good shape, so do not add any
+before that: try a change on the simulator instead. Rules it shares with the
+desktop are in `matty-model` and tested there.
+
+After a merge the same workflow builds both apps, each on a machine of its own:
+`scripts/mobile build android` on Linux and `scripts/mobile build iphone` on a
+Mac. Run the same commands to see on your computer what CI sees. They make
+debug builds, the iPhone's for the simulator: that compiles all the code and
+every plugin quickly and needs no signing. They do not open the app, and do
+not cover what only a release does, such as shrinking the Android app or
+signing.
+
+## Licenses
+
+The license page under About Matty lists every Rust crate in the app beside
+Flutter's packages. It reads `apps/mobile/assets/rust_licenses.json`, which
+`python3 scripts/mobile-licenses.py` writes from `Cargo.lock` and the crates'
+sources. Run it after adding or removing a crate. `Check` fails when a crate is
+missing from the list or is no longer in the app; a new version alone does not
+fail it.
+
+## Later
+
+- **Notifications.** Mattermost's hosted push service only serves the official
+  apps, so a server needs [Matty's plugin](notifications.md). Android needs
+  Google's service in the plugin and its own part in the app.
+- **The GPUI phone layout** (`scripts/ios-sim`, `packaging/ios`) goes away once
+  this app replaces it.

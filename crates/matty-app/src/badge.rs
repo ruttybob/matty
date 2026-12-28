@@ -24,17 +24,14 @@ pub fn dock_badge(
     if sidebar.loading {
         return Badge::Clear;
     }
-    let rows = sidebar
-        .categories
-        .iter()
-        .flat_map(|category| category.rows.iter());
+    // One row per channel: a channel under two categories counts once.
     let mut mentions = sidebar.thread_mentions;
     let mut unread = sidebar.unread_threads > 0;
     // A team the user muted for themself (#1855) counts its mentions alone.
     let muted = teams
         .iter()
         .any(|team| Some(&team.id) == current && team.muted);
-    for row in rows {
+    for row in sidebar.channels() {
         mentions += row_mentions(row, count_wide);
         unread |= row.unread && !row.muted && !muted;
     }
@@ -91,37 +88,36 @@ pub fn sources(
     count_wide: bool,
 ) -> Vec<Source> {
     let mut sources = Vec::new();
-    if sidebar.loading {
-        return sources;
-    }
-    let mut channels: Vec<Source> = sidebar
-        .categories
-        .iter()
-        .flat_map(|category| category.rows.iter())
-        .filter_map(|row| {
-            let mentions = row_mentions(row, count_wide);
-            (mentions > 0).then(|| Source::Channel {
-                id: row.id.clone(),
-                name: row.name.clone(),
-                mentions,
+    // While this server loads, only the others count, as in the badge.
+    if !sidebar.loading {
+        // A channel under two categories has two rows and one badge.
+        let mut channels: Vec<Source> = sidebar
+            .channels()
+            .filter_map(|row| {
+                let mentions = row_mentions(row, count_wide);
+                (mentions > 0).then(|| Source::Channel {
+                    id: row.id.clone(),
+                    name: row.name.clone(),
+                    mentions,
+                })
             })
-        })
-        .collect();
-    channels.sort_by_key(|source| std::cmp::Reverse(source.mentions()));
-    sources.extend(channels);
-    if sidebar.thread_mentions > 0 {
-        sources.push(Source::Threads(sidebar.thread_mentions));
+            .collect();
+        channels.sort_by_key(|source| std::cmp::Reverse(source.mentions()));
+        sources.extend(channels);
+        if sidebar.thread_mentions > 0 {
+            sources.push(Source::Threads(sidebar.thread_mentions));
+        }
+        sources.extend(
+            teams
+                .iter()
+                .filter(|team| Some(&team.id) != current && team.mentions > 0)
+                .map(|team| Source::Team {
+                    id: team.id.clone(),
+                    name: team.name.clone(),
+                    mentions: team.mentions,
+                }),
+        );
     }
-    sources.extend(
-        teams
-            .iter()
-            .filter(|team| Some(&team.id) != current && team.mentions > 0)
-            .map(|team| Source::Team {
-                id: team.id.clone(),
-                name: team.name.clone(),
-                mentions: team.mentions,
-            }),
-    );
     sources.extend(
         servers
             .iter()
@@ -197,7 +193,6 @@ pub fn detail(sources: &[Source], team: Option<&str>) -> String {
     lines.join("\n")
 }
 
-/// The sources as one log field.
 pub fn log_line(sources: &[Source]) -> String {
     sources
         .iter()
@@ -411,6 +406,33 @@ mod tests {
             "the tooltip names the place"
         );
         assert!(sources(&SidebarModel::loading(), &[], None, &[], None, false).is_empty());
+        // While this server loads, the others still count.
+        assert_eq!(
+            log_line(&sources(
+                &SidebarModel::loading(),
+                &teams,
+                Some(&current),
+                &servers,
+                Some(0),
+                false
+            )),
+            "server#1=3"
+        );
+    }
+
+    /// A channel under two categories has two rows; its mentions count once.
+    #[test]
+    fn a_channel_in_two_categories_counts_its_mentions_once() {
+        let twice = SidebarModel {
+            categories: vec![
+                Category::new("one", "One", vec![row("a").mentions(2)]),
+                Category::new("two", "Two", vec![row("a").mentions(2)]),
+            ],
+            ..SidebarModel::default()
+        };
+        let found = sources(&twice, &[], None, &[], None, false);
+        assert_eq!(found.iter().map(Source::mentions).sum::<usize>(), 2);
+        assert_eq!(dock_badge(&twice, &[], None, false), Badge::Mentions(2));
     }
 
     #[test]

@@ -9,6 +9,7 @@ use gpui_kit::Context;
 use matty_notify::Badge;
 
 use super::MainWindow;
+use crate::window_host::WindowHost as _;
 
 /// What is unread on one server, collected once per badge update: each
 /// channel the sidebars hold, and the followed threads where the window
@@ -114,7 +115,7 @@ impl MainWindow {
     /// Updates the app icon badge (#141); signed out, the sidebar is
     /// loading and the badge clears.
     pub(super) fn update_badge(&mut self, cx: &mut Context<Self>) {
-        let settings = self.settings.read(cx).get();
+        let settings = crate::settings::get(cx);
         let (count_wide, unread_dot) = (settings.badge_muted_channel_wide, settings.unread_badge);
         let rail = self.teams_model.read(cx);
         let sidebar = self.sidebar.read(cx).model();
@@ -128,12 +129,7 @@ impl MainWindow {
             rail.current_server(),
             count_wide,
         );
-        let team = rail.current().and_then(|current| {
-            rail.teams()
-                .iter()
-                .find(|team| team.id == *current)
-                .map(|team| team.name.to_string())
-        });
+        let team = rail.current_team().map(|team| team.name.to_string());
         let detail = crate::badge::detail(&sources, team.as_deref());
         self.withdraw_read(cx);
         let badge = crate::badge::shown(badge, unread_dot);
@@ -169,13 +165,7 @@ impl MainWindow {
         if servers.is_empty() {
             return;
         }
-        let shown_key = self
-            .settings
-            .read(cx)
-            .get()
-            .account
-            .as_ref()
-            .map(crate::settings::SavedAccount::data_key);
+        let shown_key = self.account_key(cx);
         let mut unread = HashMap::new();
         for server in servers {
             let state = if shown_key.as_deref() == Some(server) {

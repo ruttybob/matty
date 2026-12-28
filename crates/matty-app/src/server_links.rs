@@ -5,87 +5,7 @@
 //! link to a server Matty has not saved offers to add it.
 
 use crate::deeplink::page_url;
-
-/// Where a `matty://` or `mattermost://` page link opens.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum PageServer {
-    /// On the server shown: `url` is the page's address there.
-    Shown(String),
-    /// On the `index`th saved server, once it is shown: `url` is the page's
-    /// address there.
-    Saved {
-        /// The server's place in the saved servers.
-        index: usize,
-        /// The page's address on that server.
-        url: String,
-    },
-    /// On a server Matty has not saved: `address` is what the Add server
-    /// card starts with, the link's host and port.
-    Unsaved {
-        /// The host, with its port when the link gave one.
-        address: String,
-    },
-}
-
-/// Where the page at `path` on `host` opens. `shown` is the address of the
-/// server shown, if any, and `saved` those of the saved servers, in order.
-/// When more than one server lives on `host`, as under subpaths, the one
-/// whose subpath the link's path starts with wins; then the shown one.
-pub fn page_server(host: &str, path: &str, shown: Option<&str>, saved: &[&str]) -> PageServer {
-    let mut best: Option<(usize, PageServer)> = None;
-    let candidates = shown.map(|server| (None, server)).into_iter().chain(
-        saved
-            .iter()
-            .enumerate()
-            .map(|(i, server)| (Some(i), *server)),
-    );
-    for (index, server) in candidates {
-        let Some(url) = page_url(host, path, server) else {
-            continue;
-        };
-        let fit = subpath_fit(path, server);
-        if best.as_ref().is_some_and(|(best, _)| *best >= fit) {
-            continue;
-        }
-        let place = match index {
-            None => PageServer::Shown(url),
-            Some(index) => PageServer::Saved { index, url },
-        };
-        best = Some((fit, place));
-    }
-    match best {
-        // The shown server is saved too: it stays the one shown.
-        Some((_, PageServer::Saved { index, url }))
-            if shown.is_some_and(|shown| same_server(shown, saved[index])) =>
-        {
-            PageServer::Shown(url)
-        }
-        Some((_, place)) => place,
-        None => PageServer::Unsaved {
-            address: host.to_owned(),
-        },
-    }
-}
-
-/// How much of `path` the server's subpath covers: its length when the
-/// path starts with it, else nothing.
-fn subpath_fit(path: &str, server: &str) -> usize {
-    let Ok(url) = url::Url::parse(server) else {
-        return 0;
-    };
-    let base = url.path().trim_end_matches('/');
-    if !base.is_empty() && (path == base || path.starts_with(&format!("{base}/"))) {
-        base.len()
-    } else {
-        0
-    }
-}
-
-/// Whether two saved addresses name the same server.
-fn same_server(a: &str, b: &str) -> bool {
-    let normal = |server: &str| server.trim_end_matches('/').to_ascii_lowercase();
-    normal(a) == normal(b)
-}
+pub use matty_model::deeplink::{PageServer, page_server};
 
 /// The saved server, other than the one shown (`shown`, its index), whose
 /// post, channel or direct message page `url` is: a link in a message that
@@ -115,6 +35,30 @@ impl PendingPage {
             host: host.to_owned(),
             path: path.to_owned(),
         }
+    }
+
+    /// The page a link pasted as the server address points to, past
+    /// `server`, the installation's address the sign-in card made of it
+    /// (#2172): `None` for an address with no page in it.
+    pub fn pasted(typed: &str, server: &str) -> Option<Self> {
+        let typed = typed.trim();
+        let typed = if typed.contains("://") {
+            typed.to_owned()
+        } else {
+            format!("https://{typed}")
+        };
+        let url = url::Url::parse(&typed).ok()?;
+        let base = url::Url::parse(server).ok()?;
+        let page = url.path().trim_end_matches('/');
+        let root = base.path().trim_end_matches('/');
+        if url.host_str() != base.host_str() || page.len() <= root.len() {
+            return None;
+        }
+        let host = match url.port() {
+            Some(port) => format!("{}:{port}", url.host_str()?),
+            None => url.host_str()?.to_owned(),
+        };
+        Some(Self::new(&host, page))
     }
 
     /// The page's address on `server`, the one just signed in to; `None`
@@ -274,8 +218,31 @@ mod tests {
         }
     }
 
-    /// A link that offered to add its server opens there after sign-in,
-    /// under the server's subpath; signed in elsewhere, it does not.
+    /// #2172: a channel or message link pasted as the server address is
+    /// kept for after sign-in; a bare address keeps nothing.
+    #[test]
+    fn a_pasted_page_link_is_kept() {
+        let server = "https://chat.example.com";
+        let page = PendingPage::pasted("chat.example.com/eng/channels/town-square", server)
+            .expect("a page");
+        assert_eq!(
+            page.url_on(server).as_deref(),
+            Some("https://chat.example.com/eng/channels/town-square")
+        );
+        assert_eq!(
+            PendingPage::pasted("https://chat.example.com/", server),
+            None
+        );
+        assert_eq!(PendingPage::pasted("chat.example.com", server), None);
+        let sub = "http://intranet.example.net:8065/mm";
+        let page = PendingPage::pasted("http://intranet.example.net:8065/mm/eng/pl/abc", sub)
+            .expect("a page under the subpath");
+        assert!(
+            page.url_on(sub)
+                .is_some_and(|url| url.ends_with("/mm/eng/pl/abc"))
+        );
+    }
+
     #[test]
     fn a_pending_page_opens_on_the_server_it_names() {
         let page = match DeepLink::parse("mattermost://new.example.com:8065/eng/pl/abc") {
