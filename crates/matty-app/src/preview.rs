@@ -121,10 +121,10 @@ pub fn new_message() -> bool {
     value().as_deref() == Some("new-message")
 }
 
-/// `MATTY_PREVIEW=settings`: Settings open on the rows matching "bot",
-/// for a screenshot of the bots toggle and its line. The query.
+/// `MATTY_PREVIEW=settings`: Settings open at the bots row, for a
+/// screenshot of the toggle and its line. The row's id.
 pub fn settings() -> Option<&'static str> {
-    (value().as_deref() == Some("settings")).then_some("bot")
+    (value().as_deref() == Some("settings")).then_some("preferences.show-bots")
 }
 
 /// The people the preview hands the switcher: [`profiles`], without the

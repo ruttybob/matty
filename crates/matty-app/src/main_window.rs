@@ -924,17 +924,18 @@ impl MainWindow {
                         this.apply_update(update, window, cx);
                     }
                 } else if preview::enabled() {
-                    // The preview hands the switcher and New message the
-                    // people itself.
-                    this.switcher.update(cx, |view, cx| {
-                        view.set_people(preview::people(settings.show_bots_in_search), cx)
-                    });
-                    this.new_message.update(cx, |view, cx| {
-                        view.set_profiles(preview::people(settings.show_bots_in_search), cx)
-                    });
                     let images = cx.global::<crate::remote_images::RemoteImages>();
                     images.set_ask_first(settings.load_remote_images == RemoteImages::Ask);
                     images.set_trusted(&settings.image_sites);
+                    // The preview hands the switcher and New message the
+                    // people itself.
+                    let show_bots = settings.show_bots_in_search;
+                    this.switcher.update(cx, |view, cx| {
+                        view.set_people(preview::people(show_bots), cx)
+                    });
+                    this.new_message.update(cx, |view, cx| {
+                        view.set_profiles(preview::people(show_bots), cx)
+                    });
                 }
                 this.refill_links(window, cx);
                 cx.notify();
@@ -1205,13 +1206,13 @@ impl MainWindow {
                     .ok();
                 });
             }
-            if let Some(query) = crate::preview::settings() {
-                // Settings on the bots rows, a frame after the window shows,
+            if let Some(row) = crate::preview::settings() {
+                // Settings at the bots row, a frame after the window shows,
                 // for a screenshot of the toggle and its line.
                 let view = cx.weak_entity();
                 window.on_next_frame(move |window, cx| {
                     view.update(cx, |this, cx| {
-                        this.open_settings_search(query.into(), window, cx);
+                        this.open_settings_at(settings_pages::Section::Messages, row, window, cx);
                     })
                     .ok();
                 });
@@ -11125,8 +11126,10 @@ mod tests {
                 .borrow()
                 .iter()
                 .map(|command| match command {
-                    matty_sync::Command::OpenDirect { user_ids } => user_ids.clone(),
-                    other => panic!("a person opened something else: {other:?}"),
+                    matty_sync::Command::Request(matty_sync::Request::OpenDirect { user_ids }) => {
+                        user_ids.clone()
+                    }
+                    _ => panic!("a person opened something else"),
                 })
                 .collect()
         });

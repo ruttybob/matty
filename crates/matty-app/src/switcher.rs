@@ -667,7 +667,8 @@ impl Switcher {
     /// Types `query` into the field, as the user would have.
     pub fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
         self.query = query.to_string().into();
-        self.command
+        self.list
+            .command
             .update(cx, |state, cx| state.set_query(query, window, cx));
         self.refresh(cx);
     }
@@ -682,7 +683,7 @@ impl Switcher {
         if self.people == people {
             if settled {
                 self.places = None;
-                if self.handle.is_open() {
+                if self.list.handle.is_open() {
                     self.refresh(cx);
                 } else {
                     self.stale = true;
@@ -692,7 +693,7 @@ impl Switcher {
         }
         self.people = people;
         self.places = None;
-        if self.handle.is_open() {
+        if self.list.handle.is_open() {
             self.refresh(cx);
         } else {
             self.stale = true;
@@ -708,7 +709,7 @@ impl Switcher {
         self.people_loading = true;
         self.people_failed = false;
         self.places = None;
-        if self.handle.is_open() {
+        if self.list.handle.is_open() {
             self.refresh(cx);
         } else {
             self.stale = true;
@@ -724,7 +725,7 @@ impl Switcher {
         }
         self.people_failed = true;
         self.places = None;
-        if self.handle.is_open() {
+        if self.list.handle.is_open() {
             self.refresh(cx);
         } else {
             self.stale = true;
@@ -893,7 +894,7 @@ impl Switcher {
             state.set_trailing(
                 move |item, _, cx| {
                     let theme = UiTheme::read(cx);
-                    let tag = of(&tags, &item.value);
+                    let tag = tags.get(&item.value).copied();
                     let mentions = of(&trailing, &item.value);
                     let color = of(&colors, &item.value);
                     if tag.is_none() && mentions.is_none() && color.is_none() {
@@ -998,6 +999,7 @@ impl Switcher {
 mod tests {
     use super::*;
     use crate::sidebar::{Category, ChannelRow, Presence};
+    use gpui_kit::AppContext as _;
 
     #[test]
     fn a_send_row_needs_exactly_one_conversation_before_the_colon() {
@@ -1098,7 +1100,9 @@ mod tests {
         assert!(values.contains(&"c1".to_string()) && values.contains(&"c2".to_string()));
     }
 
-    struct Root;
+    /// A window that draws nothing and holds a switcher, built as the
+    /// main window builds one.
+    struct Root(Entity<Switcher>);
 
     impl gpui_kit::Render for Root {
         fn render(
@@ -1110,17 +1114,17 @@ mod tests {
         }
     }
 
+    fn switcher_window(model: &SidebarModel, window: &mut Window, cx: &mut App) -> Root {
+        Root(cx.new(|cx| Switcher::new(model, window, cx)))
+    }
+
     /// A person's row asks for a direct message with them, by user id.
     #[gpui_kit::test]
     fn a_person_row_opens_a_direct_message_with_them(cx: &mut gpui_kit::TestAppContext) {
         cx.update(crate::test_support::init);
         let model = SidebarModel::default();
-        let mut built = None;
-        cx.add_window(|window, cx| {
-            built = Some(cx.new(|cx| Switcher::new(&model, window, cx)));
-            Root
-        });
-        let switcher = built.unwrap();
+        let window = cx.add_window(|window, cx| switcher_window(&model, window, cx));
+        let switcher = window.update(cx, |root, _, _| root.0.clone()).unwrap();
         let event = cx.update(|cx| {
             switcher.update(cx, |switcher, _| {
                 switcher.event_for(&format!("{}u9", places::PERSON_PREFIX).into())
@@ -1137,12 +1141,8 @@ mod tests {
     ) {
         cx.update(crate::test_support::init);
         let model = SidebarModel::default();
-        let mut built = None;
-        cx.add_window(|window, cx| {
-            built = Some(cx.new(|cx| Switcher::new(&model, window, cx)));
-            Root
-        });
-        let switcher = built.unwrap();
+        let window = cx.add_window(|window, cx| switcher_window(&model, window, cx));
+        let switcher = window.update(cx, |root, _, _| root.0.clone()).unwrap();
         // The retry row is last, so the highlighted row is a search or
         // create row, as the gpuicn list picks the first enabled row.
         let highlighted = cx.update(|cx| {
@@ -1152,6 +1152,7 @@ mod tests {
                 switcher.query = "zzz".into();
                 switcher.refresh(cx);
                 switcher
+                    .list
                     .command
                     .read(cx)
                     .highlighted()
