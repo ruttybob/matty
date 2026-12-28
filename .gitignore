@@ -9,8 +9,9 @@ site/.wrangler/
 # nix build
 /result
 
-# Recreated from the pinned upstream and patches/gpui.
+# Recreated from the pinned upstream and patches/gpui; a tree of another pin is moved to .stale.
 /vendor/gpui/
+/vendor/gpui.stale/
 # Written by scripts/macos-bundle --associated-host from the .in template.
 packaging/macos/entitlements.plist
 # Recreated from crates.io and patches/gpui-base.
