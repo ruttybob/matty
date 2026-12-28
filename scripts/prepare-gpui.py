@@ -87,19 +87,44 @@ def keep_times(folder, name, content):
                 os.utime(file, ns=(time, time))
 
 
+def holds(spec, repo):
+    """Whether `repo` is the pinned commit's checkout with the patched tree in it and nothing of a developer's."""
+    if repo.is_symlink() or not (repo / ".git").is_dir():
+        return False
+    try:
+        if subprocess.run(["git", "-C", repo, "cat-file", "-e", spec["commit"]],
+                          stderr=subprocess.DEVNULL).returncode:
+            return False
+        return not (git(repo, "write-tree") != spec["tree"] or git(repo, "diff", "--name-only") or
+                    git(repo, "ls-files", "--others", "--exclude-standard"))
+    except subprocess.CalledProcessError:
+        return False
+
+
+def set_aside(repo):
+    """Move a tree that cannot be prepared in place to `gpui.stale` beside it: a new pin after an upstream merge
+    used to stop the script until someone moved it by hand."""
+    stale = repo.with_name(repo.name + ".stale")
+    if stale.is_symlink() or stale.is_file():
+        stale.unlink()
+    elif stale.exists():
+        shutil.rmtree(stale)
+    repo.rename(stale)
+    print(f"{repo.name} is of another commit or has changes: moved it to {stale.relative_to(ROOT)}; "
+          f"delete it when nothing in it is yours.")
+
+
 def prepare():
     spec = json.loads((PATCHES / "series.json").read_text())
     files = [PATCHES / name for name in spec["patches"]]
     TARGET.parent.mkdir(exist_ok=True)
     with tempfile.TemporaryDirectory(dir=TARGET.parent) as tmp:
         repo = TARGET if TARGET.exists() else Path(tmp) / "source"
-        if repo == TARGET:
-            if repo.is_symlink() or not (repo / ".git").is_dir():
-                raise SystemExit(f"Move the existing {repo} aside before preparing GPUI")
-            if subprocess.run(["git", "-C", repo, "cat-file", "-e", spec["commit"]],
-                              stderr=subprocess.DEVNULL).returncode:
-                raise SystemExit(f"GPUI's pinned commit changed. Move {repo} aside and run this script again.")
-        else:
+        if repo == TARGET and not holds(spec, repo):
+            # Kept, not deleted: it may hold a developer's edits.
+            set_aside(repo)
+            repo = Path(tmp) / "source"
+        if repo != TARGET:
             repo.mkdir()
             git(repo, "init", "-q")
             git(repo, "fetch", "--depth=1", "--no-tags", spec["upstream"], spec["commit"])
@@ -111,11 +136,7 @@ def prepare():
         tree = git(repo, "write-tree", env=env)
         if tree != spec["tree"]:
             raise SystemExit(f"Unexpected patched GPUI tree {tree}, expected {spec['tree']}")
-        if repo == TARGET:
-            if (git(repo, "write-tree") != tree or git(repo, "diff", "--name-only") or
-                    git(repo, "ls-files", "--others", "--exclude-standard")):
-                raise SystemExit(f"GPUI changed. Move {repo} aside and run this script again.")
-        else:
+        if repo != TARGET:
             git(repo, "read-tree", tree)
             git(repo, "checkout-index", "--all", "--index")
             keep_times(repo, "gpui", tree)
