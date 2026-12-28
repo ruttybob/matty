@@ -42,3 +42,8 @@
   the build runs on the Mac mini, the binary comes back into `target/`, and `run`
   launches it here. Worktrees live under `~/pets/worktrees/matty/<name>` on
   `feat/<name>` from `origin/master`.
+- Screenshots for a pull request (the template asks for them on a visible
+  change): a test cannot make them, as `TestAppContext` has no headless
+  renderer and `Window::render_to_image` refuses, and `cargo run` opens a
+  preview on this MacBook for development only; they are a GUI check, so
+  they come from the mini's desktop through computer-use (2026-12-28).
