@@ -362,31 +362,29 @@ mod warnings {
     }
 }
 
-/// The pages asked for beside a short one may answer; the list stops at
-/// the first short page and drops what they hold.
+/// The first `required` pages answer once each. The pages a first load asks
+/// for beside a short one may answer too; what they hold is dropped, as the
+/// list stops at the first short page. The page past the ceiling is never
+/// asked for.
 async fn people_pages(
     server: &wiremock::MockServer,
     body_for: impl Fn(usize) -> Vec<serde_json::Value>,
-    pages: usize,
+    required: usize,
 ) {
-    for page in 0..pages {
+    let users = |page: usize, body: Vec<serde_json::Value>| {
         wiremock::Mock::given(wiremock::matchers::method("GET"))
             .and(wiremock::matchers::path("/api/v4/users"))
             .and(wiremock::matchers::query_param("active", "true"))
             .and(wiremock::matchers::query_param("page", page.to_string()))
-            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body_for(page)))
-            .expect(1)
-            .mount(server)
-            .await;
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+    };
+    for page in 0..required {
+        users(page, body_for(page)).expect(1).mount(server).await;
     }
-    // The page past the ceiling is never asked for.
-    wiremock::Mock::given(wiremock::matchers::method("GET"))
-        .and(wiremock::matchers::path("/api/v4/users"))
-        .and(wiremock::matchers::query_param("page", "50"))
-        .respond_with(wiremock::ResponseTemplate::new(500))
-        .expect(0)
-        .mount(server)
-        .await;
+    for page in required..required.clamp(10, 50) {
+        users(page, body_for(page)).expect(..).mount(server).await;
+    }
+    users(50, Vec::new()).expect(0).mount(server).await;
 }
 
 async fn people_of(
@@ -443,11 +441,17 @@ async fn people_pages_stop_at_the_first_short_page() {
     let server = server().await;
     // Three full pages, then one of seven. The pages asked for beside the
     // short one are answered and dropped.
-    people_pages(&server, |page| {
-        (0..if page < 3 { 200 } else { 7 })
-            .map(|index| json!({"id": format!("p{page}-{index}"), "username": format!("p{page}-{index}")}))
+    people_pages(
+        &server,
+        |page| {
+            (0..if page < 3 { 200 } else { 7 })
+            .map(|index| {
+                json!({"id": format!("p{page}-{index}"), "username": format!("p{page}-{index}")})
+            })
             .collect()
-    }, 7)
+        },
+        4,
+    )
     .await;
     let users = people_of(&server, "team-short").await;
     assert_eq!(users.len(), 3 * 200 + 7);
