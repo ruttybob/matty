@@ -8,7 +8,7 @@ use matty_api::{ApiError, Client, NewChannel, PostPatch, PostsQuery, SearchQuery
 use matty_model::integrations::Integrations;
 use tokio::sync::mpsc::UnboundedSender;
 
-use crate::commands::{BROWSE_PAGES, PAGE, PEOPLE_PAGES, pages};
+use crate::commands::{BROWSE_PAGES, LIST_PAGES, PAGE, pages};
 use crate::load::{Loaded, TEAM_TRIES, retry_wait};
 use crate::{ChangeSet, Command};
 
@@ -1322,7 +1322,7 @@ impl Request {
                 channel_id,
                 group_constrained,
             } => {
-                let users = pages(PEOPLE_PAGES, |page| {
+                let users = pages(LIST_PAGES, |page| {
                     client.users_not_in_channel(
                         &team_id,
                         &channel_id,
@@ -1598,7 +1598,7 @@ impl Request {
                 team_id,
                 group_constrained,
             } => {
-                let users = pages(PEOPLE_PAGES, |page| {
+                let users = pages(LIST_PAGES, |page| {
                     client.users_not_in_team(&team_id, group_constrained, page, PAGE)
                 })
                 .await?;
@@ -1612,7 +1612,7 @@ impl Request {
                 }))
             }
             Self::TeamAdmins { team_id } => {
-                let admins = pages(PEOPLE_PAGES, |page| {
+                let admins = pages(LIST_PAGES, |page| {
                     client.team_admin_users(&team_id, page, PAGE)
                 })
                 .await?;
@@ -2216,13 +2216,13 @@ pub(crate) fn on_server(base: &str, location: &str) -> String {
 }
 
 /// A channel's people and which of them are its admins (#208), up to
-/// [`PEOPLE_PAGES`] pages of each.
+/// [`LIST_PAGES`] pages of each.
 async fn channel_members(client: &Client, channel_id: String) -> Result<Loaded, ApiError> {
     let (users, members) = futures_util::future::try_join(
-        pages(PEOPLE_PAGES, |page| {
+        pages(LIST_PAGES, |page| {
             client.channel_users(&channel_id, page, PAGE)
         }),
-        pages(PEOPLE_PAGES, |page| {
+        pages(LIST_PAGES, |page| {
             client.channel_members(&channel_id, page, PAGE)
         }),
     )
@@ -2366,10 +2366,8 @@ fn listed<T>(list: &mut Arc<[T]>, answer: Result<Vec<T>, ApiError>, failed: &mut
 /// (#988).
 async fn team_people(client: &Client, team_id: String) -> Result<Loaded, ApiError> {
     let (users, members) = futures_util::future::try_join(
-        pages(PEOPLE_PAGES, |page| client.team_users(&team_id, page, PAGE)),
-        pages(PEOPLE_PAGES, |page| {
-            client.team_members(&team_id, page, PAGE)
-        }),
+        pages(LIST_PAGES, |page| client.team_users(&team_id, page, PAGE)),
+        pages(LIST_PAGES, |page| client.team_members(&team_id, page, PAGE)),
     )
     .await?;
     let admins = members

@@ -311,3 +311,166 @@ async fn browse_lists_archived_channels_without_counting_their_members() {
     assert_eq!(channels.len(), 2);
     assert_eq!(members["c1"], 4);
 }
+
+/// Counts the warnings matty-sync logs, so a test can tell the one at the
+/// ceiling from none at all. Installed once per test binary; each test
+/// names its team so the counts do not mix.
+mod warnings {
+    use std::sync::{Mutex, Once};
+    use tracing::field::{Field, Visit};
+    use tracing_subscriber::layer::{Context, Layer, SubscriberExt};
+
+    static SEEN: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static INSTALL: Once = Once::new();
+
+    struct Capture;
+    struct Message(Option<String>);
+
+    impl Visit for Message {
+        fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = Some(format!("{value:?}"));
+            }
+        }
+    }
+
+    impl<S: tracing::Subscriber> Layer<S> for Capture {
+        fn on_event(&self, event: &tracing::Event<'_>, _: Context<'_, S>) {
+            if *event.metadata().level() == tracing::Level::WARN {
+                let mut message = Message(None);
+                event.record(&mut message);
+                if let Some(text) = message.0 {
+                    SEEN.lock().unwrap().push(text);
+                }
+            }
+        }
+    }
+
+    pub fn install() {
+        INSTALL.call_once(|| {
+            let subscriber = tracing_subscriber::registry().with(Capture);
+            let _ = tracing::subscriber::set_global_default(subscriber);
+        });
+    }
+
+    pub fn warnings_about(marker: &str) -> usize {
+        SEEN.lock()
+            .unwrap()
+            .iter()
+            .filter(|text| text.contains(marker))
+            .count()
+    }
+}
+
+/// The first `required` pages answer once each. The pages a first load asks
+/// for beside a short one may answer too; what they hold is dropped, as the
+/// list stops at the first short page. The page past the ceiling is never
+/// asked for.
+async fn people_pages(
+    server: &wiremock::MockServer,
+    body_for: impl Fn(usize) -> Vec<serde_json::Value>,
+    required: usize,
+) {
+    let users = |page: usize, body: Vec<serde_json::Value>| {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/api/v4/users"))
+            .and(wiremock::matchers::query_param("active", "true"))
+            .and(wiremock::matchers::query_param("page", page.to_string()))
+            .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(body))
+    };
+    for page in 0..required {
+        users(page, body_for(page)).expect(1).mount(server).await;
+    }
+    for page in required..required.clamp(10, 50) {
+        users(page, body_for(page)).expect(..).mount(server).await;
+    }
+    users(50, Vec::new()).expect(0).mount(server).await;
+}
+
+async fn people_of(
+    server: &wiremock::MockServer,
+    team_id: &str,
+) -> std::sync::Arc<[matty_api::models::User]> {
+    let (sync, changes) = connected(server).await;
+    sync.send(Command::FindPeople {
+        team_id: team_id.into(),
+    });
+    let ChangeSet::People { users, .. } =
+        next(&changes, |c| matches!(c, ChangeSet::People { .. })).await
+    else {
+        unreachable!()
+    };
+    users
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn people_pages_hand_no_one_over_twice() {
+    warnings::install();
+    let server = server().await;
+    // The first user of the first page comes back on the second page
+    // too: the server hands a user over twice when someone joins
+    // between two pages. The second page is short and ends the load.
+    // Page 0: 200 users. Page 1: seven users, the first a repeat. The
+    // pages asked for beside it answer the same; what they hold is dropped.
+    people_pages(
+        &server,
+        |page| {
+            (0..if page == 0 { 200 } else { 7 })
+                .map(|index| {
+                    let id = if page == 1 && index == 0 {
+                        "u0-0".to_string()
+                    } else {
+                        format!("u{page}-{index}")
+                    };
+                    json!({"id": id, "username": format!("u{page}-{index}")})
+                })
+                .collect()
+        },
+        4,
+    )
+    .await;
+    let users = people_of(&server, "team-twice").await;
+    assert_eq!(users.len(), 200 + 6);
+    assert_eq!(users.iter().filter(|user| user.id == "u0-0").count(), 1);
+    assert_eq!(warnings::warnings_about("team-twice"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn people_pages_stop_at_the_first_short_page() {
+    warnings::install();
+    let server = server().await;
+    // Three full pages, then one of seven. The pages asked for beside the
+    // short one are answered and dropped.
+    people_pages(
+        &server,
+        |page| {
+            (0..if page < 3 { 200 } else { 7 })
+            .map(|index| {
+                json!({"id": format!("p{page}-{index}"), "username": format!("p{page}-{index}")})
+            })
+            .collect()
+        },
+        4,
+    )
+    .await;
+    let users = people_of(&server, "team-short").await;
+    assert_eq!(users.len(), 3 * 200 + 7);
+    assert_eq!(users[607 - 1].id, "p3-6");
+    assert_eq!(warnings::warnings_about("team-short"), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn people_pages_stop_at_the_ceiling_with_one_warning() {
+    warnings::install();
+    let server = server().await;
+    people_pages(&server, |page| {
+        (0..200)
+            .map(|index| json!({"id": format!("c{page}-{index}"), "username": format!("c{page}-{index}")}))
+            .collect()
+    }, 50)
+    .await;
+    let users = people_of(&server, "team-ceiling").await;
+    assert_eq!(users.len(), 50 * 200);
+    assert_eq!(users[50 * 200 - 1].id, "c49-199");
+    assert_eq!(warnings::warnings_about("team-ceiling"), 1);
+}

@@ -47,6 +47,12 @@ pub enum SwitcherEvent {
     Search(SharedString),
     /// The user chose "Create channel …" with the typed name (#1658).
     CreateChannel(SharedString),
+    /// The user picked a person without a conversation yet, by user id:
+    /// open a direct message with them.
+    Message(SharedString),
+    /// The user asked to try loading the team's people again after a
+    /// failed load.
+    RetryPeople,
     /// The user picked the channel the switcher was opened to ask for.
     Picked { pick: Pick, channel: SharedString },
     /// The user picked a channel on another saved server, by its key on
@@ -97,6 +103,10 @@ const CLOSED_PREFIX: &str = "~closed:";
 const LINK_PREFIX: &str = "~link:";
 /// The value of a "Send to …" row: the channel id, `:`, then the text.
 const SEND_PREFIX: &str = "~send:";
+/// The People row while the team's people load for the first time.
+const LOADING_PEOPLE: &str = "~people-loading";
+/// The People row that asks for the people again after a failed load.
+const RETRY_PEOPLE: &str = "~people-retry";
 
 /// "ada: running late" (#1702): the one conversation the words before
 /// the colon name, and the text after it. Only an unambiguous match
@@ -283,6 +293,13 @@ pub struct Switcher {
     /// The user's notes on people, which find their conversations
     /// (#1765).
     notes: std::collections::HashMap<String, SharedString>,
+    /// The people of the shown team; those without a conversation are rows
+    /// of their own.
+    people: Vec<crate::profile::UserProfile>,
+    /// A people request is in flight.
+    people_loading: bool,
+    /// The last people request failed; the People group offers a retry.
+    people_failed: bool,
     _subscription: Subscription,
 }
 
@@ -334,6 +351,9 @@ impl Switcher {
             aliases: Default::default(),
             tags: Default::default(),
             notes: Default::default(),
+            people: Vec::new(),
+            people_loading: false,
+            people_failed: false,
             _subscription: subscription,
         };
         switcher.refresh(cx);
@@ -369,6 +389,8 @@ impl Switcher {
                 name,
                 text: text.to_string().into(),
             }
+        } else if let Some(user) = value.strip_prefix(places::PERSON_PREFIX) {
+            SwitcherEvent::Message(user.to_string().into())
         } else if let Some(user) = value.strip_prefix(CLOSED_PREFIX) {
             SwitcherEvent::Reopen(user.to_string().into())
         } else if let Some(index) = value.strip_prefix(THREAD_PREFIX) {
@@ -440,6 +462,12 @@ impl Switcher {
             Some(_) => (&none, &none.servers, 2),
         };
         let key = (pick, self.all_servers);
+        // A pick for something else than opening offers channels only.
+        let people: &[crate::profile::UserProfile] = if self.forwarding.is_none() {
+            &self.people
+        } else {
+            &[]
+        };
         if self.places.as_ref().is_none_or(|(built, _)| *built != key) {
             let places = places::Places::new(
                 &self.model,
@@ -449,6 +477,7 @@ impl Switcher {
                 &self.aliases,
                 &self.tags,
                 &self.notes,
+                people,
             );
             self.places = Some((key, places));
         }
@@ -457,6 +486,35 @@ impl Switcher {
         };
         let (mut items, trailing) =
             places.items(self.model.selected.as_ref(), &elsewhere.recent, &query);
+        // A first people load in flight, or one that failed, is said under
+        // People instead of looking like nobody matched. With a query it
+        // goes last, after every other row, so Enter still takes the
+        // channel, person, search or create row the user typed for.
+        let mut status = None;
+        if self.forwarding.is_none() && self.people.is_empty() {
+            status = if self.people_loading {
+                Some(
+                    CommandItem::new(LOADING_PEOPLE, t!("switcher-people-loading"))
+                        .group(t!("switcher-group-people"))
+                        .icon(LucideIcon::User)
+                        .disabled(true),
+                )
+            } else if self.people_failed {
+                Some(
+                    CommandItem::new(RETRY_PEOPLE, t!("switcher-people-retry"))
+                        .group(t!("switcher-group-people"))
+                        .icon(LucideIcon::RefreshCw)
+                        .keywords([t!("switcher-keyword-retry")]),
+                )
+            } else {
+                None
+            };
+            if query.is_empty()
+                && let Some(status) = status.take()
+            {
+                items.insert(0, status);
+            }
+        }
         let colors = places.colors();
         match &self.forwarding {
             Some(Pick::AddTo(_)) => only_channels(&self.model, &mut items),
@@ -473,11 +531,20 @@ impl Switcher {
         }
         if switching {
             self.add_actions(&query, &wanted, &mut items, cx);
+            // The people status row, after every synthetic row.
+            items.extend(status);
         }
         self.list
             .command
             .update(cx, |state, cx| state.set_items(items, cx));
-        Self::install_slots(&self.list.command, &self.model, trailing, colors, cx);
+        Self::install_slots(
+            &self.list.command,
+            &self.model,
+            people,
+            trailing,
+            colors,
+            cx,
+        );
     }
 
     /// Adds what the switcher offers besides places when it is there to go
@@ -597,6 +664,74 @@ impl Switcher {
         }
     }
 
+    /// Types `query` into the field, as the user would have.
+    pub fn set_query(&mut self, query: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.query = query.to_string().into();
+        self.list
+            .command
+            .update(cx, |state, cx| state.set_query(query, window, cx));
+        self.refresh(cx);
+    }
+
+    /// The people of the shown team. Those without a conversation are rows
+    /// of their own in the switcher, found by name, handle or position,
+    /// as the web app's Find Channels lists them.
+    pub fn set_people(&mut self, people: Vec<crate::profile::UserProfile>, cx: &mut Context<Self>) {
+        let settled = self.people_loading || self.people_failed;
+        self.people_loading = false;
+        self.people_failed = false;
+        if self.people == people {
+            if settled {
+                self.places = None;
+                if self.list.handle.is_open() {
+                    self.refresh(cx);
+                } else {
+                    self.stale = true;
+                }
+            }
+            return;
+        }
+        self.people = people;
+        self.places = None;
+        if self.list.handle.is_open() {
+            self.refresh(cx);
+        } else {
+            self.stale = true;
+        }
+    }
+
+    /// The team's people are being asked for; a first load says so under
+    /// People while the list is still empty.
+    pub fn set_people_loading(&mut self, cx: &mut Context<Self>) {
+        if self.people_loading {
+            return;
+        }
+        self.people_loading = true;
+        self.people_failed = false;
+        self.places = None;
+        if self.list.handle.is_open() {
+            self.refresh(cx);
+        } else {
+            self.stale = true;
+        }
+    }
+
+    /// The people could not be loaded: People offers a retry instead of
+    /// looking like nobody matched.
+    pub fn set_people_failed(&mut self, cx: &mut Context<Self>) {
+        self.people_loading = false;
+        if self.people_failed {
+            return;
+        }
+        self.people_failed = true;
+        self.places = None;
+        if self.list.handle.is_open() {
+            self.refresh(cx);
+        } else {
+            self.stale = true;
+        }
+    }
+
     /// Takes what the window gathered of other teams, recent channels and
     /// other servers, as the switcher opens.
     pub fn set_elsewhere(&mut self, elsewhere: Elsewhere, cx: &mut Context<Self>) {
@@ -666,6 +801,7 @@ impl Switcher {
     fn install_slots(
         command: &Entity<CommandState>,
         model: &SidebarModel,
+        extra: &[crate::profile::UserProfile],
         trailing: Vec<(SharedString, usize)>,
         colors: Vec<(SharedString, crate::sidebar::ColorTag)>,
         cx: &mut App,
@@ -693,11 +829,41 @@ impl Switcher {
             .rows()
             .filter_map(|row| Some((row.id.clone(), row.tag?)))
             .collect();
+        // A person without a conversation leads with their avatar and
+        // wears their tag the same way.
+        let value = |person: &crate::profile::UserProfile| {
+            SharedString::from(format!("{}{}", places::PERSON_PREFIX, person.user_id))
+        };
+        // By value, so a row finds its person at once however many the
+        // team holds.
+        let mut people: std::collections::HashMap<
+            SharedString,
+            (SharedString, Option<Presence>, SharedString),
+        > = people
+            .into_iter()
+            .map(|(id, name, presence, person)| (id, (name, presence, person)))
+            .collect();
+        people.extend(extra.iter().map(|person| {
+            (
+                value(person),
+                (
+                    person.display_name.clone(),
+                    style::shown_presence(person.presence, person.tag),
+                    person.user_id.clone(),
+                ),
+            )
+        }));
+        let mut tags: std::collections::HashMap<SharedString, crate::profile::AuthorTag> =
+            tags.into_iter().collect();
+        tags.extend(
+            extra
+                .iter()
+                .filter_map(|person| Some((value(person), person.tag?))),
+        );
         command.update(cx, |state, cx| {
             state.set_leading(
                 move |item, _, cx| {
-                    let (id, name, presence, person) =
-                        people.iter().find(|(id, ..)| *id == item.value)?;
+                    let (name, presence, person) = people.get(&item.value)?;
                     let theme = UiTheme::read(cx);
                     let slot = style::scaled(theme, 18.);
                     Some(
@@ -707,7 +873,7 @@ impl Switcher {
                             .flex_shrink_0()
                             .child(style::with_presence(
                                 crate::avatars::small(
-                                    id!("switcher.avatar.{id}"),
+                                    id!("switcher.avatar.{id}", id = item.value),
                                     name,
                                     person,
                                     cx,
@@ -728,7 +894,7 @@ impl Switcher {
             state.set_trailing(
                 move |item, _, cx| {
                     let theme = UiTheme::read(cx);
-                    let tag = of(&tags, &item.value);
+                    let tag = tags.get(&item.value).copied();
                     let mentions = of(&trailing, &item.value);
                     let color = of(&colors, &item.value);
                     if tag.is_none() && mentions.is_none() && color.is_none() {
@@ -833,6 +999,7 @@ impl Switcher {
 mod tests {
     use super::*;
     use crate::sidebar::{Category, ChannelRow, Presence};
+    use gpui_kit::AppContext as _;
 
     #[test]
     fn a_send_row_needs_exactly_one_conversation_before_the_colon() {
@@ -931,5 +1098,68 @@ mod tests {
         let values: Vec<_> = items.iter().map(|item| item.value.to_string()).collect();
         assert_eq!(values.len(), 2, "{values:?}");
         assert!(values.contains(&"c1".to_string()) && values.contains(&"c2".to_string()));
+    }
+
+    /// A window that draws nothing and holds a switcher, built as the
+    /// main window builds one.
+    struct Root(Entity<Switcher>);
+
+    impl gpui_kit::Render for Root {
+        fn render(
+            &mut self,
+            _: &mut gpui_kit::Window,
+            _: &mut gpui_kit::Context<Self>,
+        ) -> impl gpui_kit::IntoElement {
+            div()
+        }
+    }
+
+    fn switcher_window(model: &SidebarModel, window: &mut Window, cx: &mut App) -> Root {
+        Root(cx.new(|cx| Switcher::new(model, window, cx)))
+    }
+
+    /// A person's row asks for a direct message with them, by user id.
+    #[gpui_kit::test]
+    fn a_person_row_opens_a_direct_message_with_them(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(crate::test_support::init);
+        let model = SidebarModel::default();
+        let window = cx.add_window(|window, cx| switcher_window(&model, window, cx));
+        let switcher = window.update(cx, |root, _, _| root.0.clone()).unwrap();
+        let event = cx.update(|cx| {
+            switcher.update(cx, |switcher, _| {
+                switcher.event_for(&format!("{}u9", places::PERSON_PREFIX).into())
+            })
+        });
+        assert_eq!(event, Some(SwitcherEvent::Message("u9".into())));
+    }
+
+    /// After a failed people load the retry row stays last with a query,
+    /// so Enter takes the search or create row the user typed for.
+    #[gpui_kit::test]
+    fn a_failed_people_load_keeps_its_retry_row_last_with_a_query(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        cx.update(crate::test_support::init);
+        let model = SidebarModel::default();
+        let window = cx.add_window(|window, cx| switcher_window(&model, window, cx));
+        let switcher = window.update(cx, |root, _, _| root.0.clone()).unwrap();
+        // The retry row is last, so the highlighted row is a search or
+        // create row, as the gpuicn list picks the first enabled row.
+        let highlighted = cx.update(|cx| {
+            switcher.update(cx, |switcher, cx| {
+                switcher.set_people_failed(cx);
+                switcher.elsewhere.can_create = true;
+                switcher.query = "zzz".into();
+                switcher.refresh(cx);
+                switcher
+                    .list
+                    .command
+                    .read(cx)
+                    .highlighted()
+                    .map(|item| item.value.to_string())
+            })
+        });
+        assert_ne!(highlighted.as_deref(), Some(RETRY_PEOPLE));
+        assert!(highlighted.is_some(), "a row is highlighted");
     }
 }

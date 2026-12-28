@@ -57,6 +57,11 @@ impl Live {
         }
         self.learn_channel_names();
         update.categories = self.shown_categories();
+        // The last team's people are not this one's; the switcher asks for
+        // them when it opens.
+        if self.team_users.take().is_some() {
+            update.people = Some(Vec::new());
+        }
     }
 
     /// Shows `team_id` once the user picks it on the rail, with a shortcut

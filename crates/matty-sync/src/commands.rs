@@ -15,7 +15,14 @@ pub(crate) const PAGE: u32 = 200;
 /// Browse lists at most this many pages of channels, people this many of
 /// users; search covers the rest.
 pub(crate) const BROWSE_PAGES: u32 = 5;
-pub(crate) const PEOPLE_PAGES: u32 = 5;
+/// At most this many pages of a channel's or a group's members, or of a
+/// team's admins.
+pub(crate) const LIST_PAGES: u32 = 5;
+/// The people list, which New message and the quick switcher search,
+/// reads this many pages of [`PAGE`] users: 10 000 on a server. Past
+/// it the list stops and says so once; the server's own search, in New
+/// message, finds the rest.
+pub(crate) const PEOPLE_PAGES: u32 = 50;
 /// Saved posts and recent mentions show this many, newest first.
 pub const LISTING_PAGE: u32 = 60;
 
@@ -523,14 +530,13 @@ pub(crate) async fn run(
                 }))
             }
             Write::People { team_id, everyone } => {
-                let users = if everyone {
+                let fetched = if everyone {
                     pages(PEOPLE_PAGES, |page| client.active_users(page, PAGE)).await?
                 } else {
                     pages(PEOPLE_PAGES, |page| client.team_users(&team_id, page, PAGE)).await?
                 };
-                Some(Loaded::people(users, |users| ChangeSet::People {
-                    team_id,
-                    users,
+                Some(Loaded::people(once_each(fetched, &team_id), |users| {
+                    ChangeSet::People { team_id, users }
                 }))
             }
             Write::Search {
@@ -734,6 +740,29 @@ pub(crate) async fn run(
         }
     };
     let _ = results.send(message);
+}
+
+/// The people of `team_id` out of `users`, each once: the server hands a
+/// user over twice when someone joins between two pages. A list that
+/// filled [`PEOPLE_PAGES`] pages says so once, as the switcher lists no
+/// one past here and New message finds them by search.
+pub(crate) fn once_each(
+    users: Vec<matty_api::models::User>,
+    team_id: &str,
+) -> Vec<matty_api::models::User> {
+    let full = users.len() == PEOPLE_PAGES as usize * PAGE as usize;
+    let mut seen = std::collections::HashSet::with_capacity(users.len());
+    let users: Vec<matty_api::models::User> = users
+        .into_iter()
+        .filter(|user| seen.insert(user.id.clone()))
+        .collect();
+    if full {
+        tracing::warn!(
+            "people of {team_id} stop at {} users; the switcher lists no more",
+            users.len()
+        );
+    }
+    users
 }
 
 /// A paged list, up to `limit` pages of [`PAGE`]. A full first page asks for

@@ -26,9 +26,17 @@ pub(super) const SERVER_PREFIX: &str = "~server:";
 pub(super) const ALL_SERVERS: &str = "~all-servers";
 /// The value of the row saying no other server's channel matches.
 pub(super) const NO_SERVER_MATCH: &str = "~no-server-match";
+/// The value of a person without a conversation yet: their user id. Enter
+/// starts a direct message with them, as the web app's Find Channels does.
+pub(super) const PERSON_PREFIX: &str = "~person:";
+/// The note under the People group when more people matched than it lists.
+pub(super) const PEOPLE_MORE: &str = "~people-more";
 
 /// At most this many channels opened lately lead the list.
 pub(crate) const RECENT: usize = 8;
+/// People without a conversation listed at most, best matches first: a
+/// team of thousands hands the switcher more rows than anyone reads.
+pub(crate) const PEOPLE_SHOWN: usize = 50;
 
 /// One of the user's other teams on the shown server.
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -159,6 +167,7 @@ pub(super) struct Places {
 }
 
 impl Places {
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn new(
         model: &SidebarModel,
         teams: &[TeamChannels],
@@ -167,6 +176,7 @@ impl Places {
         aliases: &std::collections::HashMap<String, SharedString>,
         tags: &std::collections::HashMap<String, String>,
         notes: &std::collections::HashMap<String, SharedString>,
+        people: &[crate::profile::UserProfile],
     ) -> Self {
         let mut places = Vec::new();
         // A channel under two categories is listed once.
@@ -241,6 +251,45 @@ impl Places {
                 }
             }
         }
+        // A person without a conversation yet is a place too, as in the web
+        // app's Find Channels. A conversation that already has a row keeps
+        // its row, so nobody is listed twice.
+        let with_row: std::collections::HashSet<&str> = model
+            .categories
+            .iter()
+            .flat_map(|category| category.rows.iter())
+            .filter_map(|row| row.person.as_deref())
+            .collect();
+        let mut seen = std::collections::HashSet::new();
+        for person in people {
+            let user_id = person.user_id.as_ref();
+            if with_row.contains(user_id) || !seen.insert(user_id) {
+                continue;
+            }
+            let mut row = ChannelRow::new(
+                format!("{PERSON_PREFIX}{user_id}"),
+                person.display_name.clone(),
+                ChannelKind::Direct {
+                    presence: person.presence,
+                },
+            );
+            row.person = Some(person.user_id.clone());
+            row.handle = Some(person.username.clone());
+            row.position = person.position.clone();
+            row.status = person.status.clone();
+            row.tag = person.tag;
+            row.real_name = person.full_name.clone();
+            if let Some(note) = notes.get(user_id) {
+                row.purpose = Some(note.clone());
+            }
+            places.push(Place::new(
+                &row,
+                row.id.clone(),
+                t!("switcher-group-people"),
+                None,
+                0,
+            ));
+        }
         Self {
             places,
             teams: teams
@@ -285,15 +334,16 @@ impl Places {
         };
         let query = typed.to_lowercase();
         let all_servers = self.all_servers;
-        let places = self
-            .places
-            .iter()
-            .enumerate()
-            .filter(|(_, place)| match only {
-                None => true,
-                Some(Only::People) => place.row.kind.is_direct(),
-                Some(Only::Channels) => is_channel(&place.row),
-            });
+        let places = self.places.iter().enumerate().filter(|(_, place)| {
+            // A person without a conversation waits for a query.
+            let waits = query.is_empty() && place.value.starts_with(PERSON_PREFIX);
+            !waits
+                && match only {
+                    None => true,
+                    Some(Only::People) => place.row.kind.is_direct(),
+                    Some(Only::Channels) => is_channel(&place.row),
+                }
+        });
         let recent: Vec<&SharedString> = recent
             .iter()
             .filter(|id| selected != Some(*id))
@@ -322,10 +372,14 @@ impl Places {
             }
             let elsewhere_server = place.value.starts_with(SERVER_PREFIX);
             let opened = opened(place);
+            let person = place.value.starts_with(PERSON_PREFIX);
             // Rows of other servers keep to their own groups below this
-            // server's, whatever they match.
+            // server's, whatever they match. People without a conversation
+            // come after this server's conversations.
             let first = if elsewhere_server {
                 Bucket::Server
+            } else if person {
+                Bucket::People
             } else if place.unread() {
                 Bucket::Unread
             } else if opened.is_some() {
@@ -342,13 +396,27 @@ impl Places {
             });
         }
         ranked.sort_unstable_by_key(|rank| rank.key(query.is_empty()));
+        let mut people_left = PEOPLE_SHOWN;
+        let mut people_cut = false;
+        ranked.retain(|rank| {
+            if rank.first != Bucket::People {
+                return true;
+            }
+            if people_left > 0 {
+                people_left -= 1;
+                true
+            } else {
+                people_cut = true;
+                false
+            }
+        });
 
         let mut items = Vec::with_capacity(ranked.len());
         let mut trailing = Vec::new();
         for rank in ranked {
             let place = &self.places[rank.index];
             let group: SharedString = match rank.first {
-                Bucket::Server => place.home.clone(),
+                Bucket::Server | Bucket::People => place.home.clone(),
                 _ if !query.is_empty() => t!("switcher-group-matches"),
                 Bucket::Unread => t!("switcher-group-unread"),
                 Bucket::Recent => t!("switcher-group-recent"),
@@ -367,6 +435,15 @@ impl Places {
             if place.row.mentions > 0 {
                 trailing.push((place.value.clone(), place.row.mentions));
             }
+        }
+        if people_cut {
+            // The cap removed rows: say so, so a cut-off colleague does not
+            // look like a missing one.
+            items.push(
+                CommandItem::new(PEOPLE_MORE, t!("switcher-people-more"))
+                    .group(t!("switcher-group-people"))
+                    .disabled(true),
+            );
         }
         if all_servers && self.servers && !items.iter().any(is_server) {
             items.push(
@@ -426,6 +503,28 @@ pub(super) fn items(
         &Default::default(),
         &Default::default(),
         &Default::default(),
+        &[],
+    )
+    .items(model.selected.as_ref(), &elsewhere.recent, query)
+}
+
+#[cfg(test)]
+fn items_with_people(
+    model: &SidebarModel,
+    elsewhere: &Elsewhere,
+    query: &str,
+    all_servers: bool,
+    people: &[crate::profile::UserProfile],
+) -> (Vec<CommandItem>, Vec<(SharedString, usize)>) {
+    Places::new(
+        model,
+        &elsewhere.teams,
+        &elsewhere.servers,
+        all_servers,
+        &Default::default(),
+        &Default::default(),
+        &Default::default(),
+        people,
     )
     .items(model.selected.as_ref(), &elsewhere.recent, query)
 }
@@ -445,6 +544,7 @@ enum Bucket {
     Unread,
     Recent,
     Rest,
+    People,
     Server,
 }
 
@@ -916,6 +1016,7 @@ mod tests {
             &Default::default(),
             &Default::default(),
             &notes,
+            &[],
         );
         let (items, _) = places.items(model.selected.as_ref(), &[], "payable");
         let dm = items.iter().find(|item| item.value == "dm");
@@ -940,6 +1041,164 @@ mod tests {
         assert_eq!(values("~rand"), ["random"]);
         assert_eq!(values("#rand"), ["random"]);
         assert!(values("~ada").is_empty());
+    }
+
+    fn person(id: &str, name: &str, handle: &str) -> crate::profile::UserProfile {
+        crate::profile::UserProfile {
+            user_id: id.into(),
+            username: handle.into(),
+            display_name: name.into(),
+            position: Some("Engineer".into()),
+            presence: Presence::Offline,
+            status: None,
+            time_zone: None,
+            tag: None,
+            email: None,
+            last_active: None,
+            full_name: None,
+            role: None,
+            own: false,
+            attributes: None,
+        }
+    }
+
+    #[test]
+    fn a_person_without_a_conversation_is_found_after_the_conversations() {
+        let model = shown();
+        let mut bot = person("u9", "mfqa-auto-bot", "mfqa-auto-bot");
+        bot.tag = Some(crate::profile::AuthorTag::Bot);
+        bot.position = None;
+        let people = [
+            bot.clone(),
+            person("u2", "Adam Smith", "adam"),
+            // The same person twice is one row.
+            bot,
+        ];
+        let values = |query: &str| -> Vec<String> {
+            let (items, _) =
+                items_with_people(&model, &Elsewhere::default(), query, false, &people);
+            items.iter().map(|item| item.value.to_string()).collect()
+        };
+        // No query: the sidebar's own rows, as before.
+        assert!(
+            !values("")
+                .iter()
+                .any(|value| value.starts_with(PERSON_PREFIX))
+        );
+        // A bot is a person here too, found by name and by handle.
+        assert_eq!(values("mfqa-auto-bot"), [format!("{PERSON_PREFIX}u9")]);
+        // A conversation comes first, then the people.
+        assert_eq!(
+            values("ad"),
+            ["dm".to_string(), format!("{PERSON_PREFIX}u2")]
+        );
+        assert_eq!(values("@adam"), [format!("{PERSON_PREFIX}u2")]);
+        assert!(values("~adam").is_empty());
+        let (items, _) = items_with_people(&model, &Elsewhere::default(), "adam", false, &people);
+        let found = &items[0];
+        assert_eq!(found.group.as_deref(), Some("People"));
+        assert_eq!(found.description.as_deref(), Some("@adam · Engineer"));
+        // A job title finds its person by a word's start.
+        assert_eq!(values("engi"), [format!("{PERSON_PREFIX}u2")]);
+    }
+
+    #[test]
+    fn a_bot_row_wears_the_bot_tag_and_a_human_row_none() {
+        let model = shown();
+        let elsewhere = Elsewhere::default();
+        let mut bot = person("u9", "MFQA Auto Bot", "mfqa-auto-bot");
+        bot.tag = Some(crate::profile::AuthorTag::Bot);
+        let human = person("u2", "Mei Tanaka", "mei");
+        let people = [bot, human];
+        let places = Places::new(
+            &model,
+            &elsewhere.teams,
+            &elsewhere.servers,
+            false,
+            &Default::default(),
+            &Default::default(),
+            &Default::default(),
+            &people,
+        );
+        let tag = |value: &str| {
+            places
+                .places
+                .iter()
+                .find(|place| place.value.as_ref() == value)
+                .and_then(|place| place.row.tag)
+        };
+        assert_eq!(
+            tag(&format!("{PERSON_PREFIX}u9")),
+            Some(crate::profile::AuthorTag::Bot)
+        );
+        assert_eq!(tag(&format!("{PERSON_PREFIX}u2")), None);
+    }
+
+    #[test]
+    fn a_large_team_hands_the_switcher_fifty_people_at_most() {
+        let model = shown();
+        let mut people: Vec<_> = (0..10_000)
+            .map(|n| person(&format!("u{n}"), &format!("User {n}"), &format!("user-{n}")))
+            .collect();
+        let mut bot = person("bot", "mfqa-auto-bot", "mfqa-auto-bot");
+        bot.tag = Some(crate::profile::AuthorTag::Bot);
+        people.push(bot);
+        let started = std::time::Instant::now();
+        let (items, _) = items_with_people(&model, &Elsewhere::default(), "user", false, &people);
+        eprintln!(
+            "10 000 people, one keystroke: {:?}, {} rows",
+            started.elapsed(),
+            items.len()
+        );
+        let listed = |items: &[CommandItem]| {
+            items
+                .iter()
+                .filter(|item| item.value.starts_with(PERSON_PREFIX))
+                .count()
+        };
+        assert_eq!(listed(&items), PEOPLE_SHOWN);
+        // More people matched than are listed: the note says so.
+        assert!(
+            items.iter().any(|item| {
+                item.value == PEOPLE_MORE
+                    && item
+                        .group
+                        .as_ref()
+                        .is_some_and(|group| *group == t!("switcher-group-people"))
+            }),
+            "a capped People group says more matched"
+        );
+        // A handle's letters find the same many; one name still finds its one.
+        let (items, _) = items_with_people(&model, &Elsewhere::default(), "user-9", false, &people);
+        assert_eq!(listed(&items), PEOPLE_SHOWN);
+        let (items, _) = items_with_people(&model, &Elsewhere::default(), "mfqa", false, &people);
+        assert_eq!(listed(&items), 1);
+        assert_eq!(items[0].value, format!("{PERSON_PREFIX}bot"));
+        assert!(
+            !items.iter().any(|item| item.value == PEOPLE_MORE),
+            "an uncapped People group has no note"
+        );
+    }
+
+    #[test]
+    fn a_person_with_a_conversation_keeps_their_row() {
+        let mut model = shown();
+        for row in model
+            .categories
+            .iter_mut()
+            .flat_map(|category| &mut category.rows)
+        {
+            if row.id == "dm" {
+                row.person = Some("u1".into());
+            }
+        }
+        let people = [
+            person("u1", "Ada Lovelace", "ada"),
+            person("u2", "Adam Smith", "adam"),
+        ];
+        let (items, _) = items_with_people(&model, &Elsewhere::default(), "ada", false, &people);
+        let values: Vec<String> = items.iter().map(|item| item.value.to_string()).collect();
+        assert_eq!(values, vec!["dm".to_string(), format!("{PERSON_PREFIX}u2")]);
     }
 
     #[test]
@@ -976,6 +1235,7 @@ mod tests {
             &Default::default(),
             &tags,
             &Default::default(),
+            &[],
         );
         let (items, _) = places.items(model.selected.as_ref(), &[], "green");
         let values: Vec<&str> = items

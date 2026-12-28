@@ -871,6 +871,22 @@ pub struct MainWindow {
     sidebar_shown: bool,
 }
 
+/// The server's suggestions for New message: bots stay out while the user
+/// switched bots off, as the setting promises. Mentions in the composer
+/// keep the server's list unchanged.
+fn people_for_new_message(
+    people: Vec<crate::profile::UserProfile>,
+    show_bots: bool,
+) -> Vec<crate::profile::UserProfile> {
+    if show_bots {
+        return people;
+    }
+    people
+        .into_iter()
+        .filter(|person| person.tag != Some(crate::profile::AuthorTag::Bot))
+        .collect()
+}
+
 /// Whether notifications quote what was written: never while the screen is
 /// shared.
 fn shows_text(cx: &App) -> bool {
@@ -911,6 +927,15 @@ impl MainWindow {
                     let images = cx.global::<crate::remote_images::RemoteImages>();
                     images.set_ask_first(settings.load_remote_images == RemoteImages::Ask);
                     images.set_trusted(&settings.image_sites);
+                    // The preview hands the switcher and New message the
+                    // people itself.
+                    let show_bots = settings.show_bots_in_search;
+                    this.switcher.update(cx, |view, cx| {
+                        view.set_people(preview::people(show_bots), cx)
+                    });
+                    this.new_message.update(cx, |view, cx| {
+                        view.set_profiles(preview::people(show_bots), cx)
+                    });
                 }
                 this.refill_links(window, cx);
                 cx.notify();
@@ -1147,7 +1172,51 @@ impl MainWindow {
         Self::relay(&integrations, cx);
         let new_message = cx.new(|cx| NewMessageView::new(window, cx));
         if preview::enabled() {
-            new_message.update(cx, |view, cx| view.set_profiles(preview::profiles(), cx));
+            let show_bots = settings::get(cx).show_bots_in_search;
+            new_message.update(cx, |view, cx| {
+                view.set_profiles(preview::people(show_bots), cx)
+            });
+            switcher.update(cx, |view, cx| {
+                view.set_people(preview::people(show_bots), cx)
+            });
+            if let Some(query) = preview::switcher() {
+                // Open on a person without a conversation, a frame after the
+                // window shows, for a screenshot, with everything the
+                // switcher lists beyond the shown team as Cmd+K gives it.
+                let view = cx.weak_entity();
+                window.on_next_frame(move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.open_switcher(window, cx);
+                        this.switcher.update(cx, |switcher, cx| {
+                            switcher.set_query(query, window, cx);
+                        });
+                    })
+                    .ok();
+                });
+            }
+            if crate::preview::new_message() {
+                // The New message picker, a frame after the window shows,
+                // for a screenshot of how it fits the smallest window.
+                let view = cx.weak_entity();
+                let picker = new_message.downgrade();
+                window.on_next_frame(move |window, cx| {
+                    view.update(cx, |_, cx| {
+                        picker.update(cx, |picker, cx| picker.open(window, cx)).ok();
+                    })
+                    .ok();
+                });
+            }
+            if let Some(row) = crate::preview::settings() {
+                // Settings at the bots row, a frame after the window shows,
+                // for a screenshot of the toggle and its line.
+                let view = cx.weak_entity();
+                window.on_next_frame(move |window, cx| {
+                    view.update(cx, |this, cx| {
+                        this.open_settings_at(settings_pages::Section::Messages, row, window, cx);
+                    })
+                    .ok();
+                });
+            }
         }
         let create_channel = cx.new(|cx| CreateChannelView::new(window, cx));
         let categories = cx.new(|cx| CategoryDialogs::new(window, cx));
@@ -3832,8 +3901,10 @@ impl MainWindow {
                     pane.set_suggested(term.clone(), people.clone(), cx)
                 });
             }
+            let show_bots = settings::get(cx).show_bots_in_search;
+            let for_new_message = people_for_new_message(people.to_vec(), show_bots);
             self.new_message
-                .update(cx, |view, cx| view.add_found(people, cx));
+                .update(cx, |view, cx| view.add_found(for_new_message, cx));
         }
         if let Some((date, post)) = update.date_jump.take() {
             self.channel
@@ -3853,10 +3924,16 @@ impl MainWindow {
                 .update(cx, |view, cx| view.set_addable(people, cx));
         }
         if let Some(people) = update.people.take() {
+            self.switcher
+                .update(cx, |view, cx| view.set_people(people.clone(), cx));
             self.group_editor
                 .update(cx, |view, cx| view.set_people(people.clone(), cx));
             self.new_message
                 .update(cx, |view, cx| view.set_profiles(people, cx));
+        }
+        if update.people_failed {
+            self.switcher
+                .update(cx, |view, cx| view.set_people_failed(cx));
         }
         // Only while the pane still shows that kind of listing.
         if let Some(files) = update.channel_files.take()
@@ -5000,12 +5077,16 @@ impl MainWindow {
             )
             .person(profile.user_id.clone());
             self.add_row("direct", row, cx);
-            self.joined.push(preview::empty_channel(
+            let mut model = preview::empty_channel(
                 profile.user_id.clone(),
                 profile.display_name.clone(),
                 kind,
                 None,
-            ));
+            );
+            // As live fills it from the user: the header shows the monogram
+            // and presence, and a bot is tagged.
+            model.person = Some(Box::new(profile.clone()));
+            self.joined.push(model);
             self.open_channel(profile.user_id.clone(), window, cx);
         }
     }
@@ -5847,6 +5928,14 @@ impl MainWindow {
     fn open_direct(&mut self, user_id: SharedString, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.direct_channel(&user_id, cx) {
             self.open_in_focused_pane(id, window, cx);
+        } else if crate::preview::enabled()
+            && let Some(person) = crate::preview::profiles()
+                .into_iter()
+                .find(|person| person.user_id == user_id)
+        {
+            // The preview has no sync to make the conversation: the empty
+            // one opens as New message's does.
+            self.message(&person, window, cx);
         } else {
             self.send(Request::OpenDirect {
                 user_ids: vec![user_id.to_string()],
@@ -10994,6 +11083,99 @@ pub(crate) fn copy_image_failed(
 }
 #[cfg(test)]
 mod tests {
+    /// Picking a person who has no conversation yet opens, or asks sync for,
+    /// a direct message with the `user_id` the row named: a human and a bot
+    /// alike, and nothing else is asked.
+    #[gpui_kit::test]
+    fn a_person_picked_in_the_switcher_asks_sync_for_a_direct_message_with_them(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use crate::switcher::SwitcherEvent;
+        cx.update(crate::test_support::init);
+        let dir = tempfile::tempdir().unwrap();
+        let account = crate::settings::SavedAccount {
+            server: "http://localhost".into(),
+            user_id: "me".into(),
+            username: "me".into(),
+            display_name: "Me".into(),
+            ..Default::default()
+        };
+        let live = crate::live::Live::start(dir.path().join("account.sqlite"), &account)
+            .unwrap()
+            .0;
+        live.sent.borrow_mut().clear();
+        let (main, cx) = cx.add_window_view(super::MainWindow::new);
+        cx.run_until_parked();
+        cx.update(|window, cx| {
+            main.update(cx, |main, cx| {
+                main.live = Some(live);
+                main.on_switcher_event(&SwitcherEvent::Message("u-mei".into()), window, cx);
+                main.on_switcher_event(
+                    &SwitcherEvent::Message("u-mfqa-auto-bot".into()),
+                    window,
+                    cx,
+                );
+            })
+        });
+        let asked: Vec<Vec<String>> = cx.update(|_, cx| {
+            main.read(cx)
+                .live
+                .as_ref()
+                .unwrap()
+                .sent
+                .borrow()
+                .iter()
+                .map(|command| match command {
+                    matty_sync::Command::Request(matty_sync::Request::OpenDirect { user_ids }) => {
+                        user_ids.clone()
+                    }
+                    _ => panic!("a person opened something else"),
+                })
+                .collect()
+        });
+        assert_eq!(
+            asked,
+            [
+                vec!["u-mei".to_string()],
+                vec!["u-mfqa-auto-bot".to_string()]
+            ]
+        );
+        std::mem::forget(dir);
+    }
+
+    #[test]
+    fn new_message_drops_bot_suggestions_only_when_bots_are_off() {
+        let person =
+            |id: &str, tag: Option<crate::profile::AuthorTag>| crate::profile::UserProfile {
+                attributes: None,
+                user_id: id.into(),
+                username: id.into(),
+                display_name: id.into(),
+                position: None,
+                presence: crate::sidebar::Presence::Offline,
+                status: None,
+                time_zone: None,
+                tag,
+                email: None,
+                last_active: None,
+                full_name: None,
+                role: None,
+                own: false,
+            };
+        let people = vec![
+            person("ada", None),
+            person("bot", Some(crate::profile::AuthorTag::Bot)),
+        ];
+        let ids = |people: Vec<crate::profile::UserProfile>| -> Vec<String> {
+            people.iter().map(|p| p.user_id.to_string()).collect()
+        };
+        assert_eq!(
+            ids(super::people_for_new_message(people.clone(), true)),
+            ["ada", "bot"]
+        );
+        assert_eq!(ids(super::people_for_new_message(people, false)), ["ada"]);
+    }
+
     /// matty#2005: the shown server's session expires while Add server's
     /// sign-in card is up, which holds the sign-in prompt back until the
     /// card is cancelled. Its details still leave About Matty, and an open

@@ -161,13 +161,19 @@ pub fn note_mark(user_id: &str, cx: &App) -> Option<AnyElement> {
     Some(mark(LucideIcon::StickyNote, tip, cx))
 }
 
-fn tag_chip(label: SharedString, cx: &App) -> Div {
+fn tag_chip(label: SharedString, cx: &App) -> impl gpui_kit::IntoElement {
     let theme = UiTheme::read(cx);
+    use gpui_kit::base::TestSupportExt as _;
     div()
+        .id("author-tag")
+        .test_support()
+        .aria_label(label.clone())
         .flex_shrink_0()
         .px(theme.space(1.))
         .rounded(theme.radius.sm)
         .bg(theme.colors.muted)
+        .border_1()
+        .border_color(theme.colors.muted_foreground.opacity(0.35))
         .text_color(theme.colors.muted_foreground)
         .text_size(theme.text(10.))
         .font_weight(gpui_kit::FontWeight::SEMIBOLD)

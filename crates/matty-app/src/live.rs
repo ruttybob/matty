@@ -170,6 +170,11 @@ pub struct Live {
     join_leave_default: bool,
     /// The server shows guest tags (not `HideGuestTags`).
     guest_tags: bool,
+    /// Bot accounts count as people, as in the web app's Find Channels.
+    show_bots: bool,
+    /// The shown team's people as the server sent them, to list them again
+    /// when the bots setting flips.
+    team_users: Option<Arc<[User]>>,
     /// Each team's admins, once asked for, for the Team Admin tag on
     /// profile cards; an empty set while the answer is on its way.
     team_admins: HashMap<String, HashSet<String>>,
@@ -670,6 +675,8 @@ pub struct Update {
     pub directory: Option<Vec<DirectoryChannel>>,
     /// The shown team's people, for a new direct message.
     pub people: Option<Vec<UserProfile>>,
+    /// The people request failed; the switcher offers a retry.
+    pub people_failed: bool,
     /// Who the server says matches a typed `@name`, channel members first.
     pub suggested: Option<(String, Vec<UserProfile>)>,
     /// A channel to switch to: the one the user joined, created or
@@ -1329,6 +1336,8 @@ impl Live {
                 join_leave_chosen: None,
                 join_leave_default: true,
                 guest_tags: true,
+                show_bots: true,
+                team_users: None,
                 team_admins: HashMap::new(),
                 names: NameFormat::default(),
                 date_style: clock::date_style(),
@@ -3290,6 +3299,41 @@ impl Live {
         update
     }
 
+    /// The shown team's people, for a new direct message and for the quick
+    /// switcher. The user can message themselves, as in the web app, where
+    /// they are listed as "(you)". A bot is a person here too, as in the
+    /// web app's Find Channels: listed, marked, and openable in a direct
+    /// message, unless the user switched bots off.
+    fn people(&self, users: &[User]) -> Vec<UserProfile> {
+        let mut people: Vec<_> = users
+            .iter()
+            .filter(|user| user.delete_at == 0 && (self.show_bots || !user.is_bot))
+            .map(|user| {
+                let mut person = self.profile(user);
+                if user.id == self.me.0 {
+                    person.display_name =
+                        crate::t!("sidebar-direct-you", name = person.display_name.to_string());
+                }
+                person
+            })
+            .collect();
+        people.sort_by_key(|person| person.display_name.to_lowercase());
+        people
+    }
+
+    /// Lists the people again with their bots, or without them.
+    pub fn set_show_bots(&mut self, shown: bool) -> Update {
+        if shown == self.show_bots {
+            return Update::default();
+        }
+        self.show_bots = shown;
+        let mut update = Update::default();
+        if let Some(users) = self.team_users.clone() {
+            update.people = Some(self.people(&users));
+        }
+        update
+    }
+
     /// How many direct messages show while the account never chose.
     pub fn set_dm_limit_unset(&mut self, limit: usize) -> Update {
         let before = self.dm_limit();
@@ -3302,12 +3346,13 @@ impl Live {
     }
 
     /// Takes what sync needs of `settings`, at launch and on each change.
-    pub fn follow_settings(&mut self, settings: &Settings) -> [Update; 6] {
+    pub fn follow_settings(&mut self, settings: &Settings) -> [Update; 7] {
         let ask_images = settings.load_remote_images == settings::RemoteImages::Ask;
         [
             self.set_names(settings.name_format),
             self.set_date_style(clock::date_style()),
             self.set_dm_limit_unset(settings.visible_dms_unset),
+            self.set_show_bots(settings.show_bots_in_search),
             self.set_count_muted_wide(settings.badge_muted_channel_wide),
             self.set_channel_words(&settings.channel_keywords),
             self.set_ask_remote_images(ask_images, &settings.image_sites),
@@ -3321,7 +3366,11 @@ impl Live {
             return Update::default();
         }
         self.names = names;
-        self.rebuild_shown()
+        let mut update = self.rebuild_shown();
+        // The switcher and New message hold people with their names baked
+        // in, so they take the new format with the sidebar.
+        update.people = self.team_users.as_ref().map(|users| self.people(users));
+        update
     }
 
     /// Writes every shown date again after the user picked another way
@@ -4504,6 +4553,13 @@ impl Live {
                 if self.thread_includes(&changed) {
                     update.thread = self.thread_model();
                 }
+                // Presence is baked into each person row too, so a dot
+                // change reaches the switcher and New message.
+                if let Some(users) = self.team_users.as_ref()
+                    && users.iter().any(|user| changed.contains(user.id.as_str()))
+                {
+                    update.people = Some(self.people(users));
+                }
             }
             ChangeSet::ChannelReady { channel_id } => {
                 self.view.ready = Some(channel_id.clone());
@@ -4595,22 +4651,8 @@ impl Live {
                 for user in users.iter() {
                     self.avatars.learn(&user.id, user.last_picture_update);
                 }
-                // The user can message themselves, as in the web app, where
-                // they are listed as "(you)".
-                let mut people: Vec<_> = users
-                    .iter()
-                    .filter(|user| user.delete_at == 0 && !user.is_bot)
-                    .map(|user| {
-                        let mut person = self.profile(user);
-                        if user.id == self.me.0 {
-                            person.display_name =
-                                t!("sidebar-direct-you", name = person.display_name.to_string());
-                        }
-                        person
-                    })
-                    .collect();
-                people.sort_by_key(|person| person.display_name.to_lowercase());
-                update.people = Some(people);
+                self.team_users = Some(users.clone());
+                update.people = Some(self.people(users));
             }
             ChangeSet::Download { file_id, state } => {
                 update.download = Some((file_id.as_str().into(), state.clone()));
@@ -4939,6 +4981,11 @@ impl Live {
                 self.apply_interactive(change, &mut update);
             }
             ChangeSet::Failed(CommandError::Offline { action }) => {
+                // The switcher offers a retry instead of looking like
+                // nobody matched.
+                if *action == "find people" {
+                    update.people_failed = true;
+                }
                 update.offline_refused = Some(action);
             }
             ChangeSet::Terms(terms) => {
@@ -5052,6 +5099,9 @@ impl Live {
                             ));
                         }
                     }
+                    // The switcher offers a retry instead of looking like
+                    // nobody matched; the notice says why.
+                    "find people" => update.people_failed = true,
                     "join channel" => update.join_failed = Some(target.clone().into()),
                     // Such as an address another channel has: the sidebar,
                     // header and Rename dialog go back to what the server
@@ -5469,6 +5519,26 @@ impl Live {
                 for user in users.iter() {
                     self.learn_user(user);
                     self.take_me(user, &mut update);
+                }
+                // A name or picture change on a loaded team person reaches
+                // the people list the switcher holds.
+                if let Some(loaded) = &self.team_users
+                    && users
+                        .iter()
+                        .any(|user| loaded.iter().any(|known| known.id == user.id))
+                {
+                    let merged: std::sync::Arc<[User]> = loaded
+                        .iter()
+                        .map(|known| {
+                            users
+                                .iter()
+                                .find(|user| user.id == known.id)
+                                .cloned()
+                                .unwrap_or_else(|| known.clone())
+                        })
+                        .collect();
+                    self.team_users = Some(merged.clone());
+                    update.people = Some(self.people(&merged));
                 }
                 if self.names_a_group(users) {
                     update.categories = self.shown_categories();
@@ -9794,7 +9864,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn people_list_the_user_as_you_and_leave_out_bots() {
+    fn people_list_the_user_as_you_and_keep_bots() {
         let mut live = live();
         live.apply(&change::unreads(&["t1"]));
         let person = |id: &str, bot: bool| User {
@@ -9812,9 +9882,111 @@ pub(crate) mod tests {
         });
         let people = update.people.unwrap();
         let names: Vec<_> = people.iter().map(|p| p.username.to_string()).collect();
-        assert_eq!(names, ["ada", "me", "zed"]);
+        assert_eq!(names, ["ada", "bot", "me", "zed"]);
+        // A bot is a person here too, marked as the web app marks it.
+        assert_eq!(people[1].tag, Some(crate::profile::AuthorTag::Bot));
         // The user can message themselves, named as the web app names them.
-        assert_eq!(people[1].display_name.as_ref(), "me (you)");
+        assert_eq!(people[2].display_name.as_ref(), "me (you)");
+    }
+
+    #[test]
+    fn people_refresh_with_presence_names_and_user_updates() {
+        let mut live = live();
+        live.apply(&ChangeSet::Unreads {
+            teams: Arc::from(vec![team("t1")]),
+        });
+        let person = |id: &str, first: &str| User {
+            id: id.into(),
+            username: id.into(),
+            first_name: first.into(),
+            ..User::default()
+        };
+        live.apply(&ChangeSet::People {
+            team_id: "t1".into(),
+            users: Arc::from(vec![person("ada", "Ada"), person("zed", "Zed")]),
+        });
+        let presence = live
+            .apply(&ChangeSet::Presence(Arc::from(vec![Status {
+                user_id: "ada".into(),
+                status: "online".into(),
+                ..Status::default()
+            }])))
+            .people
+            .expect("a presence change rebuilds the people");
+        assert_eq!(presence[0].username.as_ref(), "ada");
+        assert_eq!(presence[0].presence, crate::sidebar::Presence::Online);
+        let renamed = live
+            .apply(&ChangeSet::Users(Arc::from(vec![person(
+                "ada", "Adelaide",
+            )])))
+            .people
+            .expect("a user update rebuilds the people");
+        assert_eq!(renamed[0].display_name.as_ref(), "Adelaide");
+        let now = live
+            .set_names(crate::settings::NameFormat::Username)
+            .people
+            .expect("a name format change rebuilds the people");
+        assert_eq!(now[0].display_name.as_ref(), "ada");
+    }
+
+    #[test]
+    fn people_hide_bots_when_asked() {
+        let mut live = live();
+        live.apply(&ChangeSet::Unreads {
+            teams: Arc::from(vec![team("t1")]),
+        });
+        let person = |id: &str, bot: bool| User {
+            id: id.into(),
+            username: id.into(),
+            is_bot: bot,
+            ..User::default()
+        };
+        live.apply(&ChangeSet::People {
+            team_id: "t1".into(),
+            users: Arc::from(vec![
+                person("me", false),
+                person("zed", false),
+                person("bot", true),
+                person("ada", false),
+            ]),
+        });
+        // Asking for what is already so changes nothing.
+        assert!(live.set_show_bots(true).people.is_none());
+        let names = |update: Update| -> Vec<String> {
+            update
+                .people
+                .unwrap()
+                .iter()
+                .map(|p| p.username.to_string())
+                .collect()
+        };
+        assert_eq!(names(live.set_show_bots(false)), ["ada", "me", "zed"]);
+        // And back again, without asking the server.
+        assert_eq!(names(live.set_show_bots(true)), ["ada", "bot", "me", "zed"]);
+    }
+
+    #[test]
+    fn a_failed_people_load_is_reported() {
+        let mut live = live();
+        live.apply(&ChangeSet::Unreads {
+            teams: Arc::from(vec![team("t1")]),
+        });
+        let failed = live.apply(&ChangeSet::Failed(matty_sync::CommandError::Server {
+            action: "find people",
+            target: "t1".into(),
+            error: "boom".into(),
+        }));
+        assert!(failed.people_failed);
+        let offline = live.apply(&ChangeSet::Failed(matty_sync::CommandError::Offline {
+            action: "find people",
+        }));
+        assert!(offline.people_failed);
+        let other = live.apply(&ChangeSet::Failed(matty_sync::CommandError::Server {
+            action: "load users",
+            target: "t1".into(),
+            error: "boom".into(),
+        }));
+        assert!(!other.people_failed);
     }
 
     #[test]

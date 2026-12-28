@@ -16,6 +16,18 @@ const CLOSED_KEPT: usize = 8;
 impl MainWindow {
     /// Cmd/Ctrl+K: the switcher, with what it lists beyond the shown team.
     pub(super) fn open_switcher(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // People without a conversation are rows here too: ask for the
+        // shown team's people on each open, one request per open and not
+        // per keystroke, so new joiners and renames show up.
+        if let Some(live) = &self.live
+            && let Some(team_id) = live.team()
+        {
+            live.send(matty_sync::Command::FindPeople {
+                team_id: team_id.to_string(),
+            });
+            self.switcher
+                .update(cx, |switcher, cx| switcher.set_people_loading(cx));
+        }
         let elsewhere = self.elsewhere(cx);
         self.switcher.update(cx, |switcher, cx| {
             switcher.set_elsewhere(elsewhere, cx);
@@ -197,7 +209,19 @@ impl MainWindow {
             SwitcherEvent::CreateChannel(name) => self.open_create_channel_named(name, window, cx),
             SwitcherEvent::PopOut(id) => self.pop_out_channel(id.clone(), cx),
             SwitcherEvent::OpenInSplit(id) => self.open_in_split(id.clone(), window, cx),
+            SwitcherEvent::Message(user) => self.open_direct(user.clone(), window, cx),
             SwitcherEvent::Reopen(user) => self.open_direct(user.clone(), window, cx),
+            SwitcherEvent::RetryPeople => {
+                if let Some(live) = &self.live
+                    && let Some(team_id) = live.team()
+                {
+                    live.send(matty_sync::Command::FindPeople {
+                        team_id: team_id.to_string(),
+                    });
+                }
+                self.switcher
+                    .update(cx, |switcher, cx| switcher.set_people_loading(cx));
+            }
             SwitcherEvent::OpenThread { channel, root } => {
                 self.open_recent_thread(channel.clone(), root.clone(), window, cx)
             }
