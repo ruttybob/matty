@@ -23,3 +23,9 @@ ts	id	event	commit	hash	note	result
 2026-12-21T21:19:00Z	people-list-rule	sync	91fd2c2f	749f6a0e9c4dee9f	read live.rs: added Failed find people handling and a test; ran check green 1087 passed	holds
 2026-12-21T21:19:00Z	people-cap-rule	run	91fd2c2f	778db16c759ea831	exit 0, 17.9 s	holds
 2026-12-21T21:19:18Z	people-cap-rule	sync	91fd2c2f	778db16c759ea831	read switcher/places.rs: added capped People note; ran check green 1087 passed	holds
+2026-12-28T10:58:17Z	people-list-rule	run	392a4d89	03cdc7c0f1218e42	exit 0, 375.1 s	holds
+2026-12-28T11:04:32Z	people-paging-rule	run	392a4d89	6b6bdd8af67200b9	exit 101, 314.2 s	broken
+2026-12-28T11:09:46Z	people-cap-rule	run	392a4d89	39b57b1dafaeda1a	exit 0, 276.2 s	holds
+2026-12-28T11:14:30Z	people-paging-rule	run	392a4d89	6b6bdd8af67200b9	exit 101, 337.7 s	broken
+2026-12-28T11:32:59Z	people-list-rule	sync	392a4d89	03cdc7c0f1218e42	Rebased onto upstream f209a1dc: people() now sits beside set_dm_limit_unset, set_show_bots is wired through follow_settings (7 updates), and a failed find-people load is reported in the Offline arm and in the generic Server-refusal arm of apply_change, as upstream reshaped Failed handling; test -p matty-app --lib passes (1274).	holds
+2026-12-28T11:32:59Z	people-cap-rule	sync	392a4d89	39b57b1dafaeda1a	Rebased onto upstream f209a1dc: Places::items keeps upstream's is_direct/is_channel filters with the branch's waits-for-a-query rule; items' keywords no longer carry the position (upstream matches a job title by a word's start), so the test checks the match; test -p matty-app --lib passes (1274).	holds
